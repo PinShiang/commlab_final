@@ -1,17 +1,18 @@
 %% ========================================================================
-%  USRP PHY-SKG (Step 1) : 雙電腦 TDD 互易性驗證 —— Alice 端 (TCP Client / TDD 主控端)
+%  USRP PHY-SKG (Step 1) : 雙電腦高速 TDD 互易性驗證 —— Alice 端 (TCP Client / TDD 主控端)
 %  ========================================================================
 %  架構:
 %    PC-A (本程式) --Ethernet--> USRP-2920 (192.168.10.2)      [Alice]
 %    PC-B (phy_skg_bob.m) --Ethernet--> USRP-2920 (192.168.10.2) [Bob]
 %    PC-A <====== TCP 控制 / 公開通道 (校園網路、Wi-Fi 或另一條網路線) ======> PC-B
 %
-%  每回合 TDD 流程 (Alice 主控):
-%    1. Alice -> Bob : AB_START(p)   Bob 切到 RX 並預熱後回 AB_READY
-%    2. Alice 發射探測波 (A->B)，Bob 抓到 Frame 後回 AB_DONE(Bob 的 RSS)，Alice 停止發射
-%    3. Alice 切到 RX 並預熱後送 BA_START(p)，Bob 發射探測波 (B->A)
-%    4. Alice 抓到 Frame 後送 BA_DONE(Alice 的 RSS)，Bob 停止發射
-%    -> 兩台電腦都持有完整的雙向 RSS 序列並各自畫圖
+%  高速切換與取樣率優化重點:
+%    1. 基頻取樣率提升至 Fs = 5 MHz (100 MHz / 20，雙半頻濾波器全開，空口訊框僅 0.28 ms)
+%    2. TX/RX 物件常駐鎖定 (無 release 重建) + RX BurstMode(1) 單幀即時擷取 (零殘留 buffer)
+%       + 分段等速 TX (限制 USRP TX FIFO 緩衝 <= 3~4 ms，讓 WBX 硬體 ATR 毫秒級回切)
+%       -> 開跑前自動做雙向 ATR 快切驗證，若硬體/驅動不支援才自動退回並行預熱 release 模式
+%    3. 精簡協議 (移除 AB_READY 往返，CSI 向量改為收尾批次同步) + 阻塞式低延遲 TCP 讀取
+%    4. 向量化精同步/QPSK 解調 + 節流即時繪圖，大幅提升整體通道探測取樣率 (Hz)
 %
 %  執行順序: 先在 PC-B 執行 phy_skg_bob.m (等待連線)，再於 PC-A 執行本程式。
 %  ========================================================================
@@ -27,23 +28,30 @@ cfg.tcp_port        = 50000;            % [需一致] TCP 控制埠
 cfg.usrp_ip         = '192.168.10.2';   % 本機 USRP-2920 IP (兩台電腦各自直連，可以都用預設 IP)
 
 cfg.fc              = 925e6;            % [需一致] 載波頻率 (Hz)
-cfg.Fs              = 1e6;              % [需一致] 基頻取樣率 (Hz)
-cfg.n_syms          = 20;               % [需一致] 每個探測 Frame 的 OFDM symbol 數
-cfg.num_probes      = 50;               % TDD 回合數 (Bob 會自動採用這個值)
+cfg.Fs              = 5e6;              % [需一致] 基頻取樣率 (Hz)；建議 5e6 (100M/20) 或 2.5e6 (100M/40)
+cfg.n_syms          = 12;               % [需一致] 每個探測 Frame 的 OFDM symbol 數 (12 -> 0.28 ms @ 5 MSps)
+cfg.num_probes      = 200;              % TDD 回合數 (高速模式約 20~60 Hz，200 回合約 3~10 秒)
 
 % 天線模式 [需一致]:
-%   'single_txrx' : 只在 TX/RX 埠接 1 支天線；收發切換時 release 物件 (互易性最嚴格，切換較慢)
-%   'dual_rx2'    : TX/RX 與 RX2 都接天線；物件常駐不 release (切換較快)
+%   'single_txrx' : 只在 TX/RX 埠接 1 支天線 (互易性最嚴格)
+%   'dual_rx2'    : TX/RX 與 RX2 都接天線 (必定常駐免 release)
 cfg.antenna_mode    = 'single_txrx';
 
-% 固定增益 (不可用 AGC)。兩台都是 2920，建議兩端設成一樣，讓 RSS 落在約 -35 ~ -20 dBFS
+% 切換模式 [需一致]:
+%   'auto'       : (推薦) 優先常駐 TX/RX + Burst RX 走硬體 ATR 快切；開跑前自動驗證，失敗才退回並行 release
+%   'no_release' : 強制全程常駐不 release (不做開跑前測試)
+%   'release'    : 強制每次切換 release (仍套用並行預熱 + 高取樣率優化)
+cfg.switch_mode     = 'auto';
+
+% 固定增益 (不可用 AGC)。兩台都是 2920，建議兩端設成一樣；若 Fs 升至 5 MHz 後 SNR 偏低可適度調高至 15~20 dB
 cfg.gain_tx         = 10;               % USRP-2920 TX Gain (0 ~ 31.5 dB)
 cfg.gain_rx         = 10;               % USRP-2920 RX Gain (0 ~ 31.5 dB)
 
-cfg.cap_timeout_s     = 6;              % 單向擷取最長等待時間 (需涵蓋對方 TX 物件 setup 時間)
+cfg.cap_timeout_s     = 1.5;            % 高速模式單向擷取逾時 (若退回 release 模式會自動放寬至 >= 6 s)
 cfg.msg_timeout_s     = 15;             % 等待對方控制訊息的逾時
 cfg.max_round_retries = 5;              % 每回合最多重試次數
-cfg.inter_probe_s     = 0;              % 回合間額外間隔
+cfg.inter_probe_s     = 0;              % 回合間額外間隔 (0 = 最高探測取樣率)
+cfg.plot_interval_s   = 0.15;           % 即時圖刷新間隔 (秒)，避免每次 drawnow 拖慢取樣率
 cfg.save_mat_file     = 'skg_alice_data.mat';
 
 %% 2. 建立 OFDM 系統與本機 USRP
@@ -57,7 +65,8 @@ conn = tcpclient(cfg.bob_pc_ip, cfg.tcp_port, 'ConnectTimeout', 60, 'Timeout', 2
 configureTerminator(conn, "LF");
 
 hello = struct('cmd', 'HELLO', 'fc', cfg.fc, 'Fs', cfg.Fs, 'n_syms', cfg.n_syms, ...
-    'num_probes', cfg.num_probes, 'antenna_mode', cfg.antenna_mode);
+    'num_probes', cfg.num_probes, 'antenna_mode', cfg.antenna_mode, ...
+    'switch_mode', cfg.switch_mode, 'can_keep_locked', radio.can_keep_locked);
 skg_send(conn, hello);
 ack = skg_recv(conn, 30);
 if ~skg_is_msg(ack, 'HELLO_ACK')
@@ -66,20 +75,58 @@ end
 if ~ack.ok
     error('Bob 拒絕連線：%s', ack.reason);
 end
-fprintf('已與 Bob 建立連線，參數一致。\n');
+fprintf('已與 Bob 建立連線，參數一致 (Fs = %.2f MSps, frame = %.2f ms)。\n', ...
+    cfg.Fs / 1e6, sys.frame_len / cfg.Fs * 1e3);
+
+% 若任一端無法同時鎖定 TX/RX，兩端同步採用 release 模式
+if ~(radio.can_keep_locked && logical(ack.can_keep_locked))
+    radio = skg_set_release_mode(radio, true);
+end
 
 fprintf('\n====================================================================\n');
-fprintf('  [操作提醒] 開始後請在兩支天線之間「緩慢揮手 / 移動遮蔽物 / 移動天線」，\n');
+fprintf('  [操作提醒] 開始後請在兩支天線之間揮手 / 移動遮蔽物 / 移動天線，\n');
 fprintf('             製造通道衰落，觀察雙向 RSS 是否同步起伏。\n');
-fprintf('             (single_txrx 模式每回合約 1~3 秒，動作請放慢或分段停留)\n');
+fprintf('             (高速模式每回合約 15~40 ms，正常揮手即可完整追蹤衰落)\n');
 fprintf('====================================================================\n');
 input('兩邊都準備好後，請按 Enter 開始 TDD 探測 ... ', 's');
+
+%% 3.5 單天線常駐 ATR 快切自檢 (僅在 single_txrx + auto + 雙端皆可鎖定時執行)
+if strcmp(cfg.antenna_mode, 'single_txrx') && strcmp(cfg.switch_mode, 'auto') && ~radio.release_on_switch
+    fprintf('[快切驗證] 測試單天線常駐模式 (TX/RX 硬體 ATR 自動切換) ...\n');
+    t_atr = tic;
+    skg_flush(conn);
+    skg_send(conn, struct('cmd', 'ATR_TEST'));
+    m_ab_t = skg_tx_until_msg(radio, conn, sys, sys.bank(1).tx_chunk, 0.8);
+    use_fast = false;
+    if skg_is_msg(m_ab_t, 'ATR_AB') && m_ab_t.ok
+        skg_send(conn, struct('cmd', 'ATR_BA'));
+        [ok_ba_t, ~, ~] = skg_capture(sys, radio, 3, 0.6);
+        skg_send(conn, struct('cmd', 'ATR_BA_DONE', 'ok', logical(ok_ba_t)));
+        use_fast = ok_ba_t;
+    end
+    skg_send(conn, struct('cmd', 'ATR_RESULT', 'use_fast', logical(use_fast)));
+    ack_atr = skg_recv(conn, 5); %#ok<NASGU>
+    if use_fast
+        fprintf('[快切驗證] 雙向單天線 ATR 硬體快切成功！(耗時 %.1f ms，全程免 release)\n', toc(t_atr)*1e3);
+    else
+        radio = skg_set_release_mode(radio, true);
+        fprintf('[快切驗證] 此硬體/驅動在 TX 常駐時無法由 TX/RX 接收，自動改用並行預熱 release 模式。\n');
+        fprintf('           (提示: 若在 RX2 加接第 2 支天線並改用 dual_rx2，可達零 release 最高速)\n');
+    end
+end
+
+cap_timeout = cfg.cap_timeout_s;
+if radio.release_on_switch
+    cap_timeout = max(cap_timeout, 6.0);
+end
+cfg.effective_release_on_switch = radio.release_on_switch;
 
 %% 4. TDD 主迴圈
 N_P = cfg.num_probes;
 L   = skg_log_init(N_P, numel(sys.used_sc));
 hlv = skg_live_init(N_P, 'Alice');
-t_exp = tic;
+t_exp       = tic;
+t_last_plot = tic;
 
 for p = 1:N_P
     done = false;
@@ -87,46 +134,45 @@ for p = 1:N_P
         skg_flush(conn);
 
         % ---------------- 方向 1: Alice TX -> Bob RX ----------------
+        % 不等待 AB_READY：常駐模式 Bob 立即可收；release 模式雙方 TX/RX 並行 setup 省一半時間
         b_ab = skg_bank_index('AB', p);
-        skg_send(conn, struct('cmd', 'AB_START', 'p', p));
-        m = skg_recv(conn, cfg.msg_timeout_s);
-        if ~skg_is_msg(m, 'AB_READY', p)
-            fprintf('  [Round %02d try %d] 未收到 AB_READY，重試\n', p, r_try);
-            continue;
-        end
-        m_ab = skg_tx_until_msg(radio, conn, sys.bank(b_ab).tx_long, cfg.cap_timeout_s + 4);
-        if ~skg_is_msg(m_ab, 'AB_DONE', p) || ~m_ab.ok
-            fprintf('  [Round %02d try %d] Bob 未抓到 A->B Frame，重試\n', p, r_try);
+        skg_send(conn, struct('cmd', 'AB_GO', 'p', p));
+        m_ab = skg_tx_until_msg(radio, conn, sys, sys.bank(b_ab).tx_chunk, cap_timeout + 4);
+        if ~skg_is_msg(m_ab, 'AB_OK', p) || ~m_ab.ok
+            fprintf('  [Round %03d try %d] Bob 未抓到 A->B Frame，重試\n', p, r_try);
             continue;
         end
         t_ab = toc(t_exp);
 
         % ---------------- 方向 2: Bob TX -> Alice RX ----------------
+        % 先送 BA_GO 再做 RX prepare：常駐模式 0 ms；release 模式與 Bob TX setup 並行重疊
         b_ba = skg_bank_index('BA', p);
+        skg_send(conn, struct('cmd', 'BA_GO', 'p', p));
         skg_rx_prepare(sys, radio);
-        skg_send(conn, struct('cmd', 'BA_START', 'p', p));
-        [ok_ba, res_ba, info] = skg_capture(sys, radio, b_ba, cfg.cap_timeout_s);
+        [ok_ba, res_ba, info] = skg_capture(sys, radio, b_ba, cap_timeout);
         t_ba = toc(t_exp);
-        if radio.release_on_switch
-            release(radio.rx);
-        end
 
-        m_ba       = skg_pack(res_ba, ok_ba, sys);
-        m_ba.cmd   = 'BA_DONE';
+        m_ba       = skg_pack_scalar(res_ba, ok_ba);
+        m_ba.cmd   = 'BA_OK';
         m_ba.p     = p;
         m_ba.dt_ms = (t_ba - t_ab) * 1e3;
         skg_send(conn, m_ba);
 
+        if radio.release_on_switch
+            release(radio.rx);
+        end
+
         if ~ok_ba
-            fprintf('  [Round %02d try %d] Alice 未抓到 B->A Frame (%s)，重試\n', ...
+            fprintf('  [Round %03d try %d] Alice 未抓到 B->A Frame (%s)，重試\n', ...
                 p, r_try, skg_diag_str(info));
             continue;
         end
 
-        L = skg_log_put(L, p, 'bob',   m_ab);
-        L = skg_log_put(L, p, 'alice', m_ba);
-        L.dt_ms(p)   = m_ba.dt_ms;
-        L.t_round(p) = t_ba;
+        L = skg_log_put_scalar(L, p, 'bob',   m_ab);
+        L = skg_log_put_scalar(L, p, 'alice', m_ba);
+        L.H_alice(:, p) = res_ba.H_est(sys.used_sc);
+        L.dt_ms(p)      = m_ba.dt_ms;
+        L.t_round(p)    = t_ba;
         done = true;
         break;
     end
@@ -136,9 +182,25 @@ for p = 1:N_P
     end
 
     skg_print_round(L, p, N_P);
-    skg_live_update(hlv, L, p);
+    if p == 1 || p == N_P || toc(t_last_plot) >= cfg.plot_interval_s
+        skg_live_update(hlv, L, p);
+        t_last_plot = tic;
+    end
     if cfg.inter_probe_s > 0
         pause(cfg.inter_probe_s);
+    end
+end
+
+%% 4.5 批次交換 52-Subcarrier CSI (不佔用 TDD 迴圈時間)
+ok_idx = find(~isnan(L.rss_td_alice) & ~isnan(L.rss_td_bob));
+if ~isempty(ok_idx)
+    Ha_ok = L.H_alice(:, ok_idx);
+    skg_send(conn, struct('cmd', 'CSI_SYNC', 'idx', ok_idx(:).', ...
+        'H_re', round(real(Ha_ok(:)).', 6), 'H_im', round(imag(Ha_ok(:)).', 6)));
+    m_csi = skg_recv(conn, 15);
+    if skg_is_msg(m_csi, 'CSI_SYNC_ACK')
+        n_sc = numel(sys.used_sc);
+        L.H_bob(:, m_csi.idx) = reshape(complex(m_csi.H_re(:), m_csi.H_im(:)), n_sc, numel(m_csi.idx));
     end
 end
 
@@ -183,18 +245,22 @@ lts_f = zeros(64, 1); lts_f(2:27) = L(28:53); lts_f(39:64) = L(1:26);
 lts_t = ifft(lts_f) * sqrt(64) * sys.power_scale;
 sys.lts_f        = lts_f;
 sys.lts_t_single = lts_t;
+sys.lts_mf       = flipud(conj(lts_t));                             % 預計算匹配濾波器 (加速精同步)
 sys.lts_time     = [lts_t(33:64); lts_t; lts_t];
 
 sys.preamble_len = numel(sys.sts_time) + numel(sys.lts_time);       % 448
-sys.frame_len    = sys.preamble_len + sys.N_SYMS * sys.N_SYM_LEN;   % 2048 (N_SYMS = 20)
-sys.pad_len      = 1000;
-sys.tx_cycle_len = 2 * sys.pad_len + sys.frame_len;                 % 4048
+sys.frame_len    = sys.preamble_len + sys.N_SYMS * sys.N_SYM_LEN;   % 1408 (N_SYMS = 12)
+sys.pad_len      = max(320, ceil(0.22 * sys.frame_len));            % 確保靜默區 >= 30% (10th 分位穩落雜訊區)
+sys.tx_cycle_len = 2 * sys.pad_len + sys.frame_len;                 % 2048 (N_SYMS = 12)
 
-scale = max(1, round(Fs / 1e6));
-sys.RX_SKIP         = 2500 * scale;                                 % 避開 RX 啟動暫態
-sys.rx_length       = sys.RX_SKIP + 5 * sys.tx_cycle_len;           % 每個擷取視窗至少含 4 個完整 Frame
-sys.N_RX_WARM_READS = 2;
-sys.tx_long_cycles  = 10 * scale;                                   % 每次 tx() 送出 10 個週期 (~40 ms)
+% RX 視窗與 TX 分段設計 (針對高速切換最佳化)
+sys.RX_SKIP              = 512;                                     % 略過 Burst RX 啟動暫態 (~0.1 ms @ 5 MSps)
+sys.rx_length            = sys.RX_SKIP + 3 * sys.tx_cycle_len;      % 6656 samples (~1.33 ms @ 5 MSps)，必含 >=2 個完整 Frame
+sys.N_RX_WARM_READS_COLD = max(1, ceil(0.003 * Fs / sys.rx_length));% 僅在 release 冷啟動時丟棄前 ~3 ms
+
+% 每次 tx() 送出 ~2.5 ms 的波形分段，搭配等速節流讓 USRP TX FIFO 最多殘留 ~3~4 ms
+sys.tx_chunk_cycles = max(3, round(0.0025 * Fs / sys.tx_cycle_len));
+sys.tx_chunk_s      = (sys.tx_chunk_cycles * sys.tx_cycle_len) / Fs;
 
 seeds = [101, 202, 303, 404];
 waves = cell(1, 4); bits = cell(1, 4); Xs = cell(1, 4);
@@ -204,10 +270,11 @@ end
 common_peak = max(cellfun(@(w) max(abs(w)), waves));
 tx_scale    = 0.70 / common_peak;        % 4 組波形用同一個常數縮放，發射功率完全一致
 for b = 1:4
-    sys.bank(b).tx_wave = complex(waves{b} * tx_scale);
-    sys.bank(b).tx_long = repmat(sys.bank(b).tx_wave, sys.tx_long_cycles, 1);
-    sys.bank(b).tx_bits = bits{b};
-    sys.bank(b).X_data  = Xs{b};
+    sys.bank(b).tx_wave  = complex(waves{b} * tx_scale);
+    sys.bank(b).tx_chunk = single(repmat(sys.bank(b).tx_wave, sys.tx_chunk_cycles, 1));
+    sys.bank(b).tx_bits  = bits{b};
+    sys.bank(b).X_data   = Xs{b};
+    sys.bank(b).X_unit   = Xs{b}(:) / (norm(Xs{b}(:)) + 1e-12);     % 預正規化加速 bank 相關比對
 end
 end
 
@@ -223,7 +290,9 @@ end
 function [tx_wave, tx_bits, X_data] = skg_gen_qpsk_frame(sys, seed)
 rng(seed);
 tx_bits = randi([0 1], sys.num_data_sc * 2, sys.N_SYMS);
-X_data  = qammod(tx_bits, 4, 'InputType', 'bit', 'UnitAveragePower', true);
+b_re    = tx_bits(1:2:end, :);
+b_im    = tx_bits(2:2:end, :);
+X_data  = ((2 * b_re - 1) + 1j * (1 - 2 * b_im)) / sqrt(2);         % Gray QPSK (UnitAveragePower = true)
 X = zeros(sys.N_FFT, sys.N_SYMS);
 X(sys.data_sc, :)  = X_data;
 X(sys.pilot_sc, :) = 1;
@@ -235,6 +304,15 @@ end
 
 function radio = skg_create_radio(cfg, sys)
 mcr = 100e6;   % USRP-2920 固定 100 MHz master clock
+decim = mcr / cfg.Fs;
+if abs(decim - round(decim)) > 1e-9 || decim < 4 || decim > 512
+    error('cfg.Fs = %.3g 無法整除 USRP-2920 100 MHz 時脈 (建議 1e6, 2.5e6, 5e6, 6.25e6)。', cfg.Fs);
+end
+decim = round(decim);
+if mod(decim, 4) ~= 0
+    warning('Decimation/Interpolation = %d 不是 4 的倍數，可能產生些微 CIC 滾降；建議改用 Fs = 5e6 或 2.5e6。', decim);
+end
+
 fprintf('確認本機 USRP-2920 (%s) ...\n', cfg.usrp_ip);
 chk = findsdru(cfg.usrp_ip);
 if ~strcmp(chk.Status, 'Success')
@@ -248,61 +326,68 @@ radio.tx = comm.SDRuTransmitter( ...
     'CenterFrequency',     cfg.fc, ...
     'Gain',                cfg.gain_tx, ...
     'MasterClockRate',     mcr, ...
-    'InterpolationFactor', mcr / cfg.Fs);
+    'InterpolationFactor', decim);
 
+% RX 啟用 BurstMode(1)：每次 rx() 抓取即時單幀並自動停止串流，
+% 完全避免常駐模式下的舊 UDP buffer 堆積，並讓 WBX ATR 在 TX 結束後立刻切回 TX/RX 接收。
 radio.rx = comm.SDRuReceiver( ...
     'Platform',            'N200/N210/USRP2', ...
     'IPAddress',           cfg.usrp_ip, ...
     'CenterFrequency',     cfg.fc, ...
     'Gain',                cfg.gain_rx, ...
     'MasterClockRate',     mcr, ...
-    'DecimationFactor',    mcr / cfg.Fs, ...
+    'DecimationFactor',    decim, ...
     'SamplesPerFrame',     sys.rx_length, ...
-    'OutputDataType',      'double');
+    'OutputDataType',      'single', ...
+    'EnableBurstMode',     true, ...
+    'NumFramesInBurst',    1);
 
-% WBX 子板只要 TX 與 RX 同時在運作，接收就會被硬體強制切到 RX2。
-% 單天線接 TX/RX 時，收發切換前必須先 release 另一個方向的物件。
 if strcmp(cfg.antenna_mode, 'single_txrx')
     rx_port = 'TX/RX';
-    radio.release_on_switch = true;
 elseif strcmp(cfg.antenna_mode, 'dual_rx2')
     rx_port = 'RX2';
-    radio.release_on_switch = false;
 else
     error('cfg.antenna_mode 必須是 ''single_txrx'' 或 ''dual_rx2''。');
 end
 if isprop(radio.rx, 'ReceiveAntennaPort')
     radio.rx.ReceiveAntennaPort = rx_port;
-    fprintf('[天線] ReceiveAntennaPort = ''%s''，切換時 release = %d\n', rx_port, radio.release_on_switch);
+    fprintf('[天線] ReceiveAntennaPort = ''%s'' (Fs = %.2f MSps, factor = %d, BurstRX = 1)\n', ...
+        rx_port, cfg.Fs / 1e6, decim);
 else
     warning('此 MATLAB 版本沒有 ReceiveAntennaPort，接收固定走 RX2，請在 RX2 接天線。');
 end
 
-radio.has_tx_repeat = skg_probe_tx_repeat(radio.tx, complex(zeros(size(sys.bank(1).tx_long))));
-
-% 先讓 RX 跑一次，載入驅動，之後切換會比較快
-radio.rx(); radio.rx();
-release(radio.rx);
+zero_chunk = complex(zeros(size(sys.bank(1).tx_chunk), 'single'));
+if strcmp(cfg.switch_mode, 'release')
+    radio.can_keep_locked   = false;
+    radio.release_on_switch = true;
+    try radio.tx(zero_chunk); release(radio.tx); catch; end
+    try radio.rx();           release(radio.rx); catch; end
+    fprintf('[切換] 使用者指定 release 模式。\n');
+else
+    try
+        radio.tx(zero_chunk);
+        radio.rx();
+        radio.can_keep_locked   = true;
+        radio.release_on_switch = false;
+        fprintf('[切換] TX 與 RX 物件常駐鎖定成功 (無需 release，TX 分段 = %.2f ms，RX 視窗 = %.2f ms)。\n', ...
+            sys.tx_chunk_s * 1e3, sys.rx_length / sys.Fs * 1e3);
+    catch ME
+        try release(radio.tx); catch; end
+        try release(radio.rx); catch; end
+        radio.can_keep_locked   = false;
+        radio.release_on_switch = true;
+        fprintf('[切換] 無法同時鎖定 TX/RX (%s)，自動切換為並行預熱 release 模式。\n', ME.message);
+    end
+end
 end
 
 
-function supported = skg_probe_tx_repeat(tx_obj, warm_wave)
-supported = false;
-if ~ismethod(tx_obj, 'transmitRepeat')
-    fprintf('[TX] 沒有 transmitRepeat，改用連續串流 tx() 模式。\n');
-    try tx_obj(warm_wave); release(tx_obj); catch; end
-    return;
-end
-try
-    transmitRepeat(tx_obj, warm_wave);
-    pause(0.05);
-    stopTransmission(tx_obj);
-    release(tx_obj);
-    supported = true;
-    fprintf('[TX] 支援 transmitRepeat 背景連續發射。\n');
-catch ME
-    try release(tx_obj); catch; end
-    fprintf('[TX] transmitRepeat 無法使用 (%s)，改用連續串流 tx() 模式。\n', ME.message);
+function radio = skg_set_release_mode(radio, use_release)
+radio.release_on_switch = logical(use_release);
+if use_release
+    try release(radio.tx); catch; end
+    try release(radio.rx); catch; end
 end
 end
 
@@ -314,24 +399,40 @@ try release(radio.rx);          catch; end
 end
 
 
-function msg = skg_tx_until_msg(radio, conn, wave, timeout_s)
-% 持續發射探測波，直到收到對方的控制訊息 (或逾時) 才停止
-msg = [];
+function msg = skg_tx_until_msg(radio, conn, sys, wave, timeout_s)
+% 等速分段發射探測波，直到收到對方的控制訊息 (或逾時) 才停止
+% 透過節流控制讓 USRP N210 1 MB TX SRAM 內最多僅排隊 ~1.5 個分段 (~3~4 ms)，
+% 收到 ACK 後幾毫秒內即可完全排空發射管線，讓 WBX 硬體 ATR 迅速切回接收。
+msg      = [];
+T_chunk  = sys.tx_chunk_s;
+max_lead = 1.5 * T_chunk;
+t0       = tic;
 try
-    if radio.has_tx_repeat
-        transmitRepeat(radio.tx, wave);
-        msg = skg_recv(conn, timeout_s);
-        stopTransmission(radio.tx);
-    else
-        t0 = tic;
-        while conn.NumBytesAvailable == 0 && toc(t0) < timeout_s
-            radio.tx(wave);            % 每次約 40 ms，tx() 依取樣率阻塞，發射連續不中斷
+    radio.tx(wave);                 % 立即送出第 1 段 (若 release 模式會在此完成 setup)
+    t_air_start = toc(t0);          % 扣除任何一次性 setup 時間
+    sent_dur    = T_chunk;
+
+    while conn.NumBytesAvailable == 0 && toc(t0) < timeout_s
+        elapsed = toc(t0) - t_air_start;
+        if (sent_dur - elapsed) < max_lead
+            radio.tx(wave);
+            now_el   = toc(t0) - t_air_start;
+            sent_dur = max(sent_dur, now_el) + T_chunk;
         end
-        msg = skg_recv(conn, 2);
+    end
+
+    if conn.NumBytesAvailable > 0
+        msg = skg_recv(conn, 0.5);
+    end
+
+    % 常駐模式下等待極短的剩餘 TX FIFO 排空 (~2~4 ms)，確保空口與 ATR 已完全離開 TX 狀態
+    if ~radio.release_on_switch
+        drain_end = t_air_start + sent_dur + 0.001;
+        while toc(t0) < drain_end
+        end
     end
 catch ME
-    try stopTransmission(radio.tx); catch; end
-    try release(radio.tx);          catch; end
+    try release(radio.tx); catch; end
     rethrow(ME);
 end
 if radio.release_on_switch
@@ -341,9 +442,11 @@ end
 
 
 function skg_rx_prepare(sys, radio)
-% 啟動 (lock) RX 並丟掉前幾個視窗，讓串流與 LO 穩定 / 清掉舊 buffer
-for k = 1:sys.N_RX_WARM_READS
-    radio.rx();
+% 常駐 BurstRX 模式無需預熱 (0 ms)；僅在 release 模式冷啟動後丟棄前 ~3 ms 暫態
+if radio.release_on_switch
+    for k = 1:sys.N_RX_WARM_READS_COLD
+        radio.rx();
+    end
 end
 end
 
@@ -356,24 +459,24 @@ info = struct('n_win', 0, 'diag', struct('rx_peak', 0, 'snr_est_db', -Inf, ...
     'max_Mt', 0, 'best_rho', 0, 'best_tail', 0), 'wrong_bank', 0);
 t0 = tic;
 while toc(t0) < timeout_s
-    rx_raw = radio.rx();
+    rx_raw = double(radio.rx());
     info.n_win = info.n_win + 1;
-    [fs_idx, dg] = skg_detect(sys, rx_raw);
+    [fs_idx, dg, r_clean, p_noise] = skg_detect(sys, rx_raw);
     info.diag = dg;
     if isempty(fs_idx)
         continue;
     end
-    r = skg_process_capture(sys, rx_raw, fs_idx, sys.bank(exp_b));
+    r = skg_process_capture(sys, r_clean, p_noise, fs_idx, sys.bank(exp_b));
 
     % 判斷收到的是哪一組探測波 (排除舊 buffer / 自己的發射)
-    y   = r.Y_final(:);
-    rho = zeros(1, numel(sys.bank));
+    y      = r.Y_final(:);
+    y_norm = norm(y) + 1e-12;
+    rho    = zeros(1, numel(sys.bank));
     for b = 1:numel(sys.bank)
-        xb     = sys.bank(b).X_data(:);
-        rho(b) = abs(xb' * y) / (norm(xb) * norm(y) + 1e-12);
+        rho(b) = abs(sys.bank(b).X_unit' * y) / y_norm;
     end
     [~, b_best] = max(rho);
-    if b_best == exp_b && rho(exp_b) > 0.3
+    if b_best == exp_b && rho(exp_b) > 0.35
         ok  = true;
         res = r;
         res.bank_rho = rho(exp_b);
@@ -384,29 +487,36 @@ end
 end
 
 
-function [fs_idx, diag] = skg_detect(sys, r_raw)
-% 去直流 -> STS 自相關粗同步 -> LTS 精同步與品質檢查
+function [fs_idx, diag, r, noise_floor] = skg_detect(sys, r_raw)
+% 去直流 -> STS 自相關粗同步 -> LTS 精同步與品質檢查 (向量化加速版)
 fs_idx = [];
 r_tail = r_raw(sys.RX_SKIP : end);
 r      = r_raw - mean(r_tail);
 
 blk_pwr     = movmean(abs(r(sys.RX_SKIP : end)).^2, 256);
-noise_floor = prctile_no_toolbox(blk_pwr, 10);
-sig_level   = prctile_no_toolbox(blk_pwr, 90);
+bp_s        = sort(blk_pwr(:));
+n_bp        = numel(bp_s);
+noise_floor = bp_s(max(1, round(0.10 * n_bp)));
+sig_level   = bp_s(min(n_bp, round(0.90 * n_bp)));
 
+i0 = max(1, sys.RX_SKIP - 64);
+rs = r(i0 : end);
 D = 16; Lw = 32;
-P  = movsum(r(1:end-D) .* conj(r(1+D:end)), Lw);
-R  = movsum(abs(r(1+D:end)).^2, Lw);
+P  = movsum(rs(1:end-D) .* conj(rs(1+D:end)), Lw);
+R  = movsum(abs(rs(1+D:end)).^2, Lw);
 Mt = abs(P).^2 ./ (R.^2 + 1e-12);
 M_plateau = movmean(Mt, [0 127]);
 
+off        = i0 - 1;
+skip_loc   = sys.RX_SKIP - off;
+max_loc    = max(skip_loc, numel(rs) - sys.frame_len);
 diag.rx_peak    = max(abs(r_tail));
 diag.snr_est_db = 10 * log10(max(sig_level - noise_floor, 1e-15) / (noise_floor + 1e-15));
-diag.max_Mt     = max(M_plateau(sys.RX_SKIP : max(sys.RX_SKIP, numel(r) - sys.frame_len)));
+diag.max_Mt     = max(M_plateau(skip_loc : max_loc));
 diag.best_rho   = 0;
 diag.best_tail  = 0;
 
-cand = find((Mt > 0.45) & (M_plateau > 0.65) & ((R / Lw) > 3.5 * noise_floor));
+cand = find((Mt > 0.45) & (M_plateau > 0.65) & ((R / Lw) > 3.5 * noise_floor)) + off;
 cand(cand < sys.RX_SKIP | cand > numel(r) - sys.frame_len - 100) = [];
 
 while ~isempty(cand)
@@ -426,21 +536,19 @@ end
 
 
 function [fs_idx, rho, tail_ratio] = skg_fine_timing(sys, r, c, noise_floor)
-% 用 LTS1 + LTS2 (相距 64 點) 的配對相關找唯一主峰
+% 用 LTS1 + LTS2 (相距 64 點) 的向量化配對相關找唯一主峰
 fs_idx = []; rho = 0; tail_ratio = 0;
 N  = sys.N_FFT;
-sr = max(1, c - 32) : min(c + 540, numel(r) - N);
-if numel(sr) <= N
+sr_start = max(1, c - 32);
+sr_end   = min(c + 540, numel(r) - N);
+if (sr_end - sr_start + 1) <= N
     return;
 end
-lc = zeros(numel(sr), 1);
-for ii = 1:numel(sr)
-    lc(ii) = abs(r(sr(ii) + (0:N-1))' * sys.lts_t_single);
-end
+lc      = abs(conv(r(sr_start : sr_end + N - 1), sys.lts_mf, 'valid'));
 lc_pair = lc(1:end-N) + lc(1+N:end);
 [~, p]  = max(lc_pair);
 
-l1 = sr(p) - 2;                           % FFT 視窗往 CP 內退 2 點
+l1 = (sr_start + p - 1) - 2;              % FFT 視窗往 CP 內退 2 點
 fs = l1 - 32 - numel(sys.sts_time);
 if fs < (sys.RX_SKIP - 250) || fs + sys.frame_len - 1 > numel(r)
     return;
@@ -455,7 +563,8 @@ spread = max(Y(sys.used_sc)) / (mean(Y(sys.used_sc)) + 1e-12);
 
 rf         = r(fs : fs + sys.frame_len - 1);
 p_pre      = mean(abs(rf(1:sys.preamble_len)).^2);
-p_tail     = mean(abs(rf(end - 5*sys.N_SYM_LEN + 1 : end)).^2);
+n_tail     = min(5, sys.N_SYMS) * sys.N_SYM_LEN;
+p_tail     = mean(abs(rf(end - n_tail + 1 : end)).^2);
 tail_ratio = p_tail / (p_pre + 1e-12);
 
 if rho > 0.70 && spread < 18 && p_pre > 3.5 * noise_floor && tail_ratio > 0.30 && tail_ratio < 3.0
@@ -464,12 +573,8 @@ end
 end
 
 
-function res = skg_process_capture(sys, rx_raw, fs_idx, probe)
-% RSS / SNR / CFO / 通道估測 / 4-QAM 解調
-r_clean = rx_raw - mean(rx_raw(sys.RX_SKIP : end));
-blk_pwr = movmean(abs(r_clean(sys.RX_SKIP : end)).^2, 256);
-p_noise = prctile_no_toolbox(blk_pwr, 10);
-
+function res = skg_process_capture(sys, r_clean, p_noise, fs_idx, probe)
+% RSS / SNR / CFO / 通道估測 / 向量化 Gray QPSK 解調
 rf      = r_clean(fs_idx : fs_idx + sys.frame_len - 1);
 rf_nodc = rf - mean(rf);
 res.frame_start = fs_idx;
@@ -504,34 +609,38 @@ Y_eq = zeros(N, Ns);
 Y_eq(used, :) = Y(used, :) ./ (H(used) + 1e-12);
 ph  = angle(mean(Y_eq(sys.pilot_sc, :), 1));
 Y_p = Y_eq .* exp(-1j * ph);
-res.Y_final  = Y_p(sys.data_sc, :);
-rx_bits      = qamdemod(res.Y_final, 4, 'OutputType', 'bit', 'UnitAveragePower', true);
-[~, res.ber] = biterr(probe.tx_bits(:), rx_bits(:));
+res.Y_final = Y_p(sys.data_sc, :);
+
+rx_bits = zeros(size(probe.tx_bits));
+rx_bits(1:2:end, :) = double(real(res.Y_final) > 0);
+rx_bits(2:2:end, :) = double(imag(res.Y_final) < 0);
+res.ber = mean(rx_bits(:) ~= probe.tx_bits(:));
 end
 
 
-function val = prctile_no_toolbox(x, p)
-xs  = sort(x(:));
-val = xs(max(1, min(numel(xs), round(p / 100 * numel(xs)))));
-end
-
-
-%% ---------------- TCP 訊息 (JSON，一行一則) ----------------
+%% ---------------- TCP 訊息 (JSON，一行一則，阻塞式低延遲讀取) ----------------
 function skg_send(conn, s)
 writeline(conn, jsonencode(s));
 end
 
 
 function s = skg_recv(conn, timeout_s)
-s  = [];
-t0 = tic;
-while conn.NumBytesAvailable == 0
-    if toc(t0) > timeout_s
-        return;
+s = [];
+if conn.NumBytesAvailable == 0
+    to_val = max(0.05, timeout_s);
+    if abs(conn.Timeout - to_val) > 1e-6
+        conn.Timeout = to_val;
     end
-    pause(0.002);
+    ws = warning('off', 'all');
+    try
+        line = readline(conn);
+    catch
+        line = "";
+    end
+    warning(ws);
+else
+    line = readline(conn);
 end
-line = readline(conn);
 if isempty(line) || strlength(line) == 0
     return;
 end
@@ -554,20 +663,16 @@ end
 end
 
 
-function m = skg_pack(res, ok, sys)
-n_sc = numel(sys.used_sc);
+function m = skg_pack_scalar(res, ok)
 m = struct('ok', logical(ok), 'rss_td', 0, 'rss_csi', 0, 'snr', 0, 'cfo', 0, ...
-    'ber', 1, 'peak', 0, 'H_re', zeros(1, n_sc), 'H_im', zeros(1, n_sc));
+    'ber', 1, 'peak', 0);
 if ok
-    Hu        = res.H_est(sys.used_sc);
     m.rss_td  = res.rss_td_dbfs;
     m.rss_csi = res.rss_csi_db;
     m.snr     = res.snr_db;
     m.cfo     = res.cfo_hz;
     m.ber     = res.ber;
     m.peak    = res.rx_peak;
-    m.H_re    = real(Hu(:)).';
-    m.H_im    = imag(Hu(:)).';
 end
 end
 
@@ -593,14 +698,13 @@ L.t_round = nan(N_P, 1);
 end
 
 
-function L = skg_log_put(L, p, who, m)
+function L = skg_log_put_scalar(L, p, who, m)
 L.(['rss_td_'  who])(p) = m.rss_td;
 L.(['rss_csi_' who])(p) = m.rss_csi;
 L.(['snr_'     who])(p) = m.snr;
 L.(['cfo_'     who])(p) = m.cfo;
 L.(['ber_'     who])(p) = m.ber;
 L.(['peak_'    who])(p) = m.peak;
-L.(['H_'       who])(:, p) = complex(m.H_re(:), m.H_im(:));
 end
 
 
@@ -609,8 +713,8 @@ warn = '';
 if L.peak_alice(p) > 0.9 || L.peak_bob(p) > 0.9
     warn = ' [接收接近飽和，請調降增益]';
 end
-fprintf(['[Round %02d/%02d] RSS_A = %+6.2f dBFS (SNR %4.1f dB) | RSS_B = %+6.2f dBFS (SNR %4.1f dB) ' ...
-         '| dt = %5.0f ms | BER (A,B) = (%.3f, %.3f)%s\n'], ...
+fprintf(['[Round %03d/%03d] RSS_A = %+6.2f dBFS (SNR %4.1f dB) | RSS_B = %+6.2f dBFS (SNR %4.1f dB) ' ...
+         '| dt = %5.1f ms | BER (A,B) = (%.3f, %.3f)%s\n'], ...
     p, N_P, L.rss_td_alice(p), L.snr_alice(p), L.rss_td_bob(p), L.snr_bob(p), ...
     L.dt_ms(p), L.ber_alice(p), L.ber_bob(p), warn);
 end
@@ -619,14 +723,14 @@ end
 function h = skg_live_init(N_P, role)
 h.fig = figure('Name', sprintf('[%s] Live TDD RSS Monitor', role), 'Position', [70 80 920 620]);
 subplot(2, 1, 1);
-h.raw_a = plot(1:N_P, nan(N_P, 1), 'b-o', 'LineWidth', 1.5, 'MarkerSize', 4, 'MarkerFaceColor', 'b'); hold on;
-h.raw_b = plot(1:N_P, nan(N_P, 1), 'r-s', 'LineWidth', 1.5, 'MarkerSize', 4, 'MarkerFaceColor', 'r');
+h.raw_a = plot(1:N_P, nan(N_P, 1), 'b-o', 'LineWidth', 1.4, 'MarkerSize', 3, 'MarkerFaceColor', 'b'); hold on;
+h.raw_b = plot(1:N_P, nan(N_P, 1), 'r-s', 'LineWidth', 1.4, 'MarkerSize', 3, 'MarkerFaceColor', 'r');
 grid on; xlim([1 N_P]); xlabel('Probe Index'); ylabel('RSS (dBFS)');
 title(sprintf('[%s] Raw Bidirectional RSS', role));
 legend('Alice RSS (B \rightarrow A)', 'Bob RSS (A \rightarrow B)', 'Location', 'best');
 subplot(2, 1, 2);
-h.zm_a = plot(1:N_P, nan(N_P, 1), 'b-o',  'LineWidth', 1.6, 'MarkerSize', 4, 'MarkerFaceColor', 'b'); hold on;
-h.zm_b = plot(1:N_P, nan(N_P, 1), 'r--s', 'LineWidth', 1.6, 'MarkerSize', 4, 'MarkerFaceColor', 'r');
+h.zm_a = plot(1:N_P, nan(N_P, 1), 'b-o',  'LineWidth', 1.5, 'MarkerSize', 3, 'MarkerFaceColor', 'b'); hold on;
+h.zm_b = plot(1:N_P, nan(N_P, 1), 'r--s', 'LineWidth', 1.5, 'MarkerSize', 3, 'MarkerFaceColor', 'r');
 yline(0, 'k:', 'HandleVisibility', 'off');
 grid on; xlim([1 N_P]); xlabel('Probe Index'); ylabel('Zero-Mean RSS (dB)');
 h.ttl = title('Zero-Mean Fading Overlay');
@@ -649,8 +753,10 @@ set(h.zm_a, 'YData', za);
 set(h.zm_b, 'YData', zb);
 if nnz(ok) >= 3 && std(a(ok)) > 1e-4 && std(b(ok)) > 1e-4
     C = corrcoef(a(ok), b(ok));
-    set(h.ttl, 'String', sprintf('Zero-Mean Fading Overlay (\\rho = %.4f, range = %.1f dB)', ...
-        C(1, 2), max(a(ok)) - min(a(ok))));
+    dt_sub = L.dt_ms(1:p);
+    dt_med = median(dt_sub(ok), 'omitnan');
+    set(h.ttl, 'String', sprintf('Zero-Mean Fading Overlay (\\rho = %.4f, range = %.1f dB, med dt = %.1f ms)', ...
+        C(1, 2), max(a(ok)) - min(a(ok)), dt_med));
 end
 drawnow limitrate;
 end
@@ -672,15 +778,36 @@ za = ra - mean(ra); zb = rb - mean(rb);
 zca = ca - mean(ca); zcb = cb - mean(cb);
 offset = mean(ra - rb);
 
+t_ok = L.t_round(idx);
+probe_rate_hz = NaN;
+mean_round_ms = NaN;
+if all(~isnan(t_ok)) && (t_ok(end) > t_ok(1))
+    mean_round_ms = mean(diff(t_ok)) * 1e3;
+    probe_rate_hz = (N_ok - 1) / (t_ok(end) - t_ok(1));
+end
+
 fprintf('\n==================== 通道互易性評估 (%s) ====================\n', cfg.role);
 fprintf('  有效回合數                 : %d\n', N_ok);
+fprintf('  基頻取樣率 Fs              : %.2f MSps (Frame = %.2f ms)\n', cfg.Fs / 1e6, sys.frame_len / cfg.Fs * 1e3);
+if isfield(cfg, 'effective_release_on_switch')
+    if cfg.effective_release_on_switch
+        fprintf('  實際切換模式               : release 模式 (並行預熱)\n');
+    else
+        fprintf('  實際切換模式               : 常駐零 release (硬體 ATR / BurstRX)\n');
+    end
+end
 fprintf('  時域 RSS 相關係數 rho_TD   : %.4f\n', rho_td);
 fprintf('  CSI 平均功率相關 rho_CSI   : %.4f\n', rho_csi);
 fprintf('  固定偏移 mean(A - B)       : %+.2f dB\n', offset);
 fprintf('  去均值殘差 std(zA - zB)    : %.2f dB\n', std(za - zb));
 fprintf('  動態範圍 Alice / Bob       : %.2f / %.2f dB\n', max(ra)-min(ra), max(rb)-min(rb));
 if any(~isnan(L.dt_ms(idx)))
-    fprintf('  平均雙向探測間隔 dt        : %.0f ms\n', mean(L.dt_ms(idx)));
+    dt_v = L.dt_ms(idx);
+    fprintf('  雙向探測間隔 dt (中位/平均): %.1f / %.1f ms (min %.1f, max %.1f ms)\n', ...
+        median(dt_v, 'omitnan'), mean(dt_v, 'omitnan'), min(dt_v), max(dt_v));
+end
+if ~isnan(probe_rate_hz)
+    fprintf('  整體通道探測取樣率         : %.2f Hz (平均每回合 %.1f ms)\n', probe_rate_hz, mean_round_ms);
 end
 fprintf('  平均 BER Alice / Bob       : %.2e / %.2e\n', mean(L.ber_alice(idx)), mean(L.ber_bob(idx)));
 if max(ra)-min(ra) < 1.5 && max(rb)-min(rb) < 1.5
@@ -689,34 +816,42 @@ end
 fprintf('==============================================================\n');
 
 skg_data.cfg = cfg; skg_data.log = L; skg_data.rho_td = rho_td; skg_data.rho_csi = rho_csi;
+skg_data.probe_rate_hz = probe_rate_hz;
 save(cfg.save_mat_file, 'skg_data');
 fprintf('已存檔：%s\n', cfg.save_mat_file);
 
 figure('Name', sprintf('[%s] RSS Reciprocity', cfg.role), 'Position', [100 60 960 760]);
 subplot(3, 1, 1);
-plot(idx, ra, 'b-o', 'LineWidth', 1.5, 'MarkerSize', 4, 'MarkerFaceColor', 'b'); hold on;
-plot(idx, rb, 'r-s', 'LineWidth', 1.5, 'MarkerSize', 4, 'MarkerFaceColor', 'r');
+plot(idx, ra, 'b-o', 'LineWidth', 1.4, 'MarkerSize', 3, 'MarkerFaceColor', 'b'); hold on;
+plot(idx, rb, 'r-s', 'LineWidth', 1.4, 'MarkerSize', 3, 'MarkerFaceColor', 'r');
 grid on; xlabel('Probe Index'); ylabel('RSS (dBFS)');
-title(sprintf('Raw RSS Sequences (offset \\Delta\\mu = %+.2f dB)', offset));
+if ~isnan(probe_rate_hz)
+    title(sprintf('Raw RSS Sequences (Fs = %.1f MSps, Rate = %.1f Hz, \\Delta\\mu = %+.2f dB)', ...
+        cfg.Fs/1e6, probe_rate_hz, offset));
+else
+    title(sprintf('Raw RSS Sequences (Fs = %.1f MSps, offset \\Delta\\mu = %+.2f dB)', ...
+        cfg.Fs/1e6, offset));
+end
 legend('Alice (B \rightarrow A)', 'Bob (A \rightarrow B)', 'Location', 'best');
 subplot(3, 1, 2);
-plot(idx, za, 'b-o', 'LineWidth', 1.6, 'MarkerSize', 4, 'MarkerFaceColor', 'b'); hold on;
-plot(idx, zb, 'r--s', 'LineWidth', 1.6, 'MarkerSize', 4, 'MarkerFaceColor', 'r');
+plot(idx, za, 'b-o', 'LineWidth', 1.5, 'MarkerSize', 3, 'MarkerFaceColor', 'b'); hold on;
+plot(idx, zb, 'r--s', 'LineWidth', 1.5, 'MarkerSize', 3, 'MarkerFaceColor', 'r');
 yline(0, 'k:', 'HandleVisibility', 'off');
 grid on; xlabel('Probe Index'); ylabel('Zero-Mean RSS (dB)');
-title(sprintf('Zero-Mean RSS Overlay (\\rho_{TD} = %.4f, mean dt = %.0f ms)', rho_td, mean(L.dt_ms(idx))));
+title(sprintf('Zero-Mean RSS Overlay (\\rho_{TD} = %.4f, med dt = %.1f ms)', ...
+    rho_td, median(L.dt_ms(idx), 'omitnan')));
 legend('Alice', 'Bob', 'Location', 'best');
 subplot(3, 1, 3);
-plot(idx, zca, 'b-^', 'LineWidth', 1.4, 'MarkerSize', 4); hold on;
-plot(idx, zcb, 'r--v', 'LineWidth', 1.4, 'MarkerSize', 4);
+plot(idx, zca, 'b-^', 'LineWidth', 1.3, 'MarkerSize', 3); hold on;
+plot(idx, zcb, 'r--v', 'LineWidth', 1.3, 'MarkerSize', 3);
 yline(0, 'k:', 'HandleVisibility', 'off');
 grid on; xlabel('Probe Index'); ylabel('Zero-Mean |H|^2_{avg} (dB)');
 title(sprintf('52-Subcarrier Average Channel Power (\\rho_{CSI} = %.4f)', rho_csi));
 legend('Alice', 'Bob', 'Location', 'best');
 
-figure('Name', sprintf('[%s] Correlation & Own CSI', cfg.role), 'Position', [160 100 1020 430]);
+figure('Name', sprintf('[%s] Correlation & Subcarriers', cfg.role), 'Position', [160 100 1020 430]);
 subplot(1, 2, 1);
-scatter(ra, rb, 40, idx, 'filled'); hold on;
+scatter(ra, rb, 36, idx, 'filled'); hold on;
 colorbar;
 pf = polyfit(ra, rb, 1);
 xf = linspace(min(ra), max(ra), 100);

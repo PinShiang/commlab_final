@@ -21,6 +21,9 @@
 clear; close all; clc;
 
 %% 1. 參數設定 (標註 [需一致] 的參數必須與 phy_skg_alice.m 相同)
+cfg.exp_name        = 'los_hand_wave';  % 預設場景名稱 (Alice 連線後會自動同步 Alice 的 exp_name 與時間戳記)
+cfg.save_dir        = 'dataset';        % .mat 存檔資料夾 (留空 '' 則存在目前資料夾)
+
 cfg.role            = 'bob';
 cfg.tcp_port        = 50000;            % [需一致] TCP 控制埠
 cfg.usrp_ip         = '192.168.10.2';   % 本機 USRP-2920 IP
@@ -39,7 +42,8 @@ cfg.cap_timeout_s   = 1.5;              % 高速模式 A->B 擷取逾時 (若退
 cfg.tx_timeout_s    = 6;                % B->A 發射逾時 (會自動確保 >= cap_timeout + 4 s)
 cfg.idle_timeout_s  = 600;              % 閒置多久沒收到指令就結束
 cfg.plot_interval_s = 0.15;             % 即時圖刷新間隔 (秒)
-cfg.save_mat_file   = 'skg_bob_data.mat';
+cfg.run_timestamp   = char(datetime('now', 'Format', 'yyyyMMdd_HHmmss'));
+[cfg.save_mat_file, cfg.exp_name_clean] = skg_make_save_path(cfg.save_dir, cfg.role, cfg.exp_name, cfg.run_timestamp);
 
 %% 2. 建立 OFDM 系統與本機 USRP
 sys   = skg_system(cfg.Fs, cfg.n_syms);
@@ -103,10 +107,21 @@ while true
 
             N_P = m.num_probes;
             cfg.num_probes = N_P;
+            if isfield(m, 'exp_name') && ~isempty(strtrim(char(m.exp_name)))
+                cfg.exp_name = char(m.exp_name);
+            end
+            if isfield(m, 'run_timestamp') && ~isempty(strtrim(char(m.run_timestamp)))
+                cfg.run_timestamp = char(m.run_timestamp);
+            else
+                cfg.run_timestamp = char(datetime('now', 'Format', 'yyyyMMdd_HHmmss'));
+            end
+            [cfg.save_mat_file, cfg.exp_name_clean] = skg_make_save_path(cfg.save_dir, cfg.role, cfg.exp_name, cfg.run_timestamp);
+
             L   = skg_log_init(N_P, numel(sys.used_sc));
             hlv = skg_live_init(N_P, 'Bob');
             fprintf('參數確認完成 (Fs = %.2f MSps, 共 %d 回合)，等待 Alice 開始 ...\n', ...
                 cfg.Fs / 1e6, N_P);
+            fprintf('本次存檔路徑：%s\n', cfg.save_mat_file);
 
         case 'ATR_TEST'
             % 單天線常駐 ATR 快切自檢：方向 1 (Bob 接收 bank 1)
@@ -813,6 +828,10 @@ fprintf('==============================================================\n');
 
 skg_data.cfg = cfg; skg_data.log = L; skg_data.rho_td = rho_td; skg_data.rho_csi = rho_csi;
 skg_data.probe_rate_hz = probe_rate_hz;
+save_parent = fileparts(cfg.save_mat_file);
+if ~isempty(save_parent) && ~exist(save_parent, 'dir')
+    mkdir(save_parent);
+end
 save(cfg.save_mat_file, 'skg_data');
 fprintf('已存檔：%s\n', cfg.save_mat_file);
 
@@ -867,4 +886,22 @@ plot(k_s, Hb, 'r--s', 'LineWidth', 1.4, 'MarkerSize', 3.5);
 grid on; xlim([-28 28]); xlabel('Subcarrier k'); ylabel('Normalized |H[k]| (dB)');
 title(sprintf('Round %d Subcarrier Magnitude', last));
 legend('Alice |H_{BA}[k]|', 'Bob |H_{AB}[k]|', 'Location', 'best');
+end
+
+
+function [save_path, tag_clean] = skg_make_save_path(save_dir, role, exp_name, ts)
+% 依自訂實驗名稱與時間戳記產生不重複的 .mat 存檔路徑
+tag_clean = regexprep(strtrim(char(exp_name)), '[^A-Za-z0-9_-]', '_');
+tag_clean = regexprep(tag_clean, '_+', '_');
+tag_clean = regexprep(tag_clean, '^_|_$', '');
+if isempty(tag_clean)
+    fname = sprintf('skg_%s_%s.mat', role, ts);
+else
+    fname = sprintf('skg_%s_%s_%s.mat', role, tag_clean, ts);
+end
+if ~isempty(strtrim(char(save_dir)))
+    save_path = fullfile(strtrim(char(save_dir)), fname);
+else
+    save_path = fname;
+end
 end

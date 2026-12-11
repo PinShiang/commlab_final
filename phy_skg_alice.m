@@ -20,7 +20,7 @@
 clear; close all; clc;
 
 %% 1. 參數設定 (標註 [需一致] 的參數必須與 phy_skg_bob.m 相同)
-cfg.exp_name        = 'los_hand_wave';  % ★ 每次跑前可自訂場景名稱 (會自動加進 .mat 檔名並同步給 Bob)
+cfg.exp_name        = 'test';  % ★ 每次跑前可自訂場景名稱 (會自動加進 .mat 檔名並同步給 Bob)
 cfg.save_dir        = 'dataset';        % .mat 存檔資料夾 (留空 '' 則存在目前資料夾)
 
 cfg.role            = 'alice';
@@ -407,11 +407,11 @@ end
 
 function msg = skg_tx_until_msg(radio, conn, sys, wave, timeout_s)
 % 等速分段發射探測波，直到收到對方的控制訊息 (或逾時) 才停止
-% 透過節流控制讓 USRP N210 1 MB TX SRAM 內最多僅排隊 ~1.5 個分段 (~3~4 ms)，
-% 收到 ACK 後幾毫秒內即可完全排空發射管線，讓 WBX 硬體 ATR 迅速切回接收。
+% 透過節流控制讓 USRP N210 1 MB TX SRAM 內最多僅排隊 ~2 個分段 (~5 ms)，
+% 降低 OS 排程抖動造成的 TX Underrun，同時收到 ACK 後幾毫秒內即可排空管線切回接收。
 msg      = [];
 T_chunk  = sys.tx_chunk_s;
-max_lead = 1.5 * T_chunk;
+max_lead = 2.0 * T_chunk;
 t0       = tic;
 try
     radio.tx(wave);                 % 立即送出第 1 段 (若 release 模式會在此完成 setup)
@@ -556,7 +556,7 @@ lc_pair = lc(1:end-N) + lc(1+N:end);
 
 l1 = (sr_start + p - 1) - 2;              % FFT 視窗往 CP 內退 2 點
 fs = l1 - 32 - numel(sys.sts_time);
-if fs < (sys.RX_SKIP - 250) || fs + sys.frame_len - 1 > numel(r)
+if fs < sys.RX_SKIP || fs + sys.frame_len - 1 > numel(r)
     return;
 end
 

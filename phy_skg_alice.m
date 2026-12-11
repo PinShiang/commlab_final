@@ -27,8 +27,8 @@ clear; close all; clc;
 clear mex;
 
 %% 1. 參數設定 (標註 [需一致] 的參數必須與 phy_skg_bob.m 相同)
-cfg.exp_name        = '1manmove';  % ★ 每次跑前可自訂場景名稱 (會自動加進 .mat 檔名並同步給 Bob)
-cfg.save_dir        = 'dataset';        % .mat 存檔資料夾 (留空 '' 則存在目前資料夾)
+cfg.exp_name        = 'nlos_move_usrp';  % ★ 每次跑前可自訂場景名稱 (會自動加進 .mat 檔名並同步給 Bob)
+cfg.save_dir        = 'dataset1000';        % .mat 存檔資料夾 (留空 '' 則存在目前資料夾)
 
 cfg.role            = 'alice';
 cfg.bob_pc_ip       = '192.168.0.109';   % ★ 請改成 PC-B 在「電腦間網路」上的 IP (在 PC-B 執行 ipconfig 查詢)
@@ -40,7 +40,7 @@ cfg.usrp_ip         = '192.168.10.2';   % 本機 USRP-2920 IP (兩台電腦各�
 cfg.fc              = 925e6;            % [需一致] 載波頻率 (Hz)
 cfg.Fs              = 5e6;              % [需一致] 基頻取樣率 (Hz)；建議 5e6 (100M/20) 或 2.5e6 (100M/40)
 cfg.n_syms          = 12;               % [需一致] 每個探測 Frame 的 OFDM symbol 數 (12 -> 0.28 ms @ 5 MSps)
-cfg.num_probes      = 200;              % TDD 回合數 (高速模式約 20~60 Hz，200 回合約 3~10 秒)
+cfg.num_probes      = 1000;              % TDD 回合數 (高速模式約 20~60 Hz，200 回合約 3~10 秒)
 
 % 天線模式 [需一致]:
 %   'single_txrx' : 只在 TX/RX 埠接 1 支天線 (互易性最嚴格)

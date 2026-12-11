@@ -101,6 +101,7 @@ while true
         case 'AB_START'
             % ---------- A->B：Bob 接收 (RX 一直在保溫，不需要預熱) ----------
             p = m.p; k = m.k;
+            skg.drain(radio, sys, 0.5);   % 上一回合印出/畫圖期間累積的舊資料先清掉 (時間戳才準)
             t_a   = toc(t_ref);
             pr_ab = skg.probe(sys, 'AB', p, k);
             pr_ba = skg.probe(sys, 'BA', p, k);

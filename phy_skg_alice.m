@@ -103,6 +103,8 @@ for p = 1:N_P
         pr_ba = skg.probe(sys, 'BA', p, k);
 
         % ---------------- 方向 1: Alice TX -> Bob RX ----------------
+        % 回合之間 (印出/畫圖/TCP) 沒讀 RX，先把累積的舊資料清掉，之後的時間戳才是即時的
+        skg.drain(radio, sys, 0.5);
         skg.send(conn, struct('cmd', 'AB_START', 'p', p, 'k', k));
         t1 = toc(t_ref);
         stream_wave = skg.tx_start(radio, pr_ab);

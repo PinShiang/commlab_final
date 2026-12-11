@@ -164,6 +164,7 @@ function radio = create_radio(cfg, sys)
     radio.has_tx_repeat = false;
     radio.tx_start_ms   = NaN;
     radio.tx_stop_ms    = NaN;
+    radio.Fs            = cfg.Fs;     % TX 節流用
     if any(strcmp(cfg.tx_method, {'auto', 'repeat'})) && ismethod(radio.tx, 'transmitRepeat')
         try
             ts = zeros(1, 3); tp = zeros(1, 3);
@@ -260,17 +261,25 @@ end
 
 
 function [m, t_seen, n_win] = wait_msg_hot(radio, conn, timeout_s, stream_wave, t_ref)
-% 等待下一則 TCP 訊息，同時持續讀 RX (保溫)；串流模式下也會持續 tx() 探測波
+% 等待下一則 TCP 訊息，同時持續讀 RX (保溫)；串流模式下也會持續 tx() 探測波。
+% TX 節流：上一段還沒播完就不再塞新的，USRP TX 佇列最多只有 1 段 (~8 ms)。
+% 沒節流時 tx() 會立刻返回，佇列越堆越多，停止後還會繼續發射 ~60 ms (實測 dt 被拖到 ~72 ms)。
+% 段與段之間有空檔沒關係：每段都含完整的 Frame 與靜默區。
     m = []; t_seen = NaN; n_win = 0;
     t0 = tic;
+    if ~isempty(stream_wave)
+        chunk_s = numel(stream_wave) / radio.Fs;
+        sent_s  = 0;                 % 已送出的波形結束時間 (相對 t0)
+    end
     while toc(t0) < timeout_s
         if conn.NumBytesAvailable > 0
             t_seen = toc(t_ref);
             m = skg.recv(conn, 2);
             return;
         end
-        if ~isempty(stream_wave)
+        if ~isempty(stream_wave) && sent_s - toc(t0) <= 0.001
             radio.tx(stream_wave);
+            sent_s = max(sent_s, toc(t0)) + chunk_s;
         end
         skg.rx_read(radio);
         n_win = n_win + 1;

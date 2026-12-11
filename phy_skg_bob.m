@@ -18,7 +18,14 @@
 %  Windows 防火牆需允許 MATLAB 接受 TCP 連入 (第一次執行跳出視窗時按「允許」)。
 %  ========================================================================
 
+% 先釋放前一次可能殘留的 USRP 物件並卸載底層 UHD MEX，避免前次異常中斷造成 TX busy
+if exist('guard_radio', 'var'), clear guard_radio; end
+if exist('radio', 'var') && isstruct(radio)
+    try if isfield(radio, 'tx'), stopTransmission(radio.tx); release(radio.tx); end; catch; end
+    try if isfield(radio, 'rx'), release(radio.rx); end; catch; end
+end
 clear; close all; clc;
+clear mex;
 
 %% 1. 參數設定 (標註 [需一致] 的參數必須與 phy_skg_alice.m 相同)
 cfg.exp_name        = 'los_hand_wave';  % 預設場景名稱 (Alice 連線後會自動同步 Alice 的 exp_name 與時間戳記)
@@ -32,7 +39,7 @@ cfg.fc              = 925e6;            % [需一致] 載波頻率 (Hz)
 cfg.Fs              = 5e6;              % [需一致] 基頻取樣率 (Hz)；建議 5e6 (100M/20) 或 2.5e6 (100M/40)
 cfg.n_syms          = 12;               % [需一致] 每個探測 Frame 的 OFDM symbol 數
 cfg.antenna_mode    = 'single_txrx';    % [需一致] 'single_txrx' 或 'dual_rx2'
-cfg.switch_mode     = 'auto';           % [需一致] 'auto' (推薦)、'no_release' 或 'release'
+cfg.switch_mode     = 'no_release';     % [需一致] 'no_release' (推薦，不做 ATR 測試)、'auto' 或 'release'
 
 % 固定增益 (不可用 AGC)。若 Fs 升至 5 MHz 後 SNR 偏低可與 Alice 同步調高至 15~20 dB
 cfg.gain_tx         = 10;               % USRP-2920 TX Gain (0 ~ 31.5 dB)
@@ -122,27 +129,6 @@ while true
             fprintf('參數確認完成 (Fs = %.2f MSps, 共 %d 回合)，等待 Alice 開始 ...\n', ...
                 cfg.Fs / 1e6, N_P);
             fprintf('本次存檔路徑：%s\n', cfg.save_mat_file);
-
-        case 'ATR_TEST'
-            % 單天線常駐 ATR 快切自檢：方向 1 (Bob 接收 bank 1)
-            [ok_ab_t, ~, ~] = skg_capture(sys, radio, 1, 0.5);
-            skg_send(server, struct('cmd', 'ATR_AB', 'ok', logical(ok_ab_t)));
-
-        case 'ATR_BA'
-            % 單天線常駐 ATR 快切自檢：方向 2 (Bob 發射 bank 3 直到 ATR_BA_DONE)
-            skg_tx_until_msg(radio, server, sys, sys.bank(3).tx_chunk, 1.0);
-
-        case 'ATR_RESULT'
-            if ~logical(m.use_fast)
-                radio       = skg_set_release_mode(radio, true);
-                cap_timeout = max(cfg.cap_timeout_s, 6.0);
-                tx_timeout  = max(cfg.tx_timeout_s, cap_timeout + 4.0);
-                fprintf('[快切驗證] 改用並行預熱 release 模式。\n');
-            else
-                fprintf('[快切驗證] 雙向單天線 ATR 硬體快切成功！(全程免 release)\n');
-            end
-            cfg.effective_release_on_switch = radio.release_on_switch;
-            skg_send(server, struct('cmd', 'ATR_RESULT_ACK'));
 
         case 'AB_GO'
             % ---------- A->B：Bob 接收 (不等待 AB_READY，常駐 0 ms / release 與 Alice 並行預熱) ----------
@@ -372,23 +358,67 @@ zero_chunk = complex(zeros(size(sys.bank(1).tx_chunk), 'single'));
 if strcmp(cfg.switch_mode, 'release')
     radio.can_keep_locked   = false;
     radio.release_on_switch = true;
-    try radio.tx(zero_chunk); release(radio.tx); catch; end
-    try radio.rx();           release(radio.rx); catch; end
+    try radio.tx(zero_chunk); stopTransmission(radio.tx); release(radio.tx); catch; end
+    try radio.rx();           release(radio.rx);                             catch; end
     fprintf('[切換] 使用者指定 release 模式。\n');
 else
-    try
-        radio.tx(zero_chunk);
-        radio.rx();
+    locked = false;
+    last_err = '';
+    for attempt = 1:3
+        try
+            radio.tx(zero_chunk);
+            radio.rx();
+            % 空讀 2 幀清空上次殘留的 UDP / USRP buffer
+            for k_fl = 1:2
+                radio.rx();
+            end
+            locked = true;
+            break;
+        catch ME
+            last_err = ME.message;
+            try stopTransmission(radio.tx); catch; end
+            try release(radio.tx);          catch; end
+            try release(radio.rx);          catch; end
+            if attempt < 3
+                fprintf('[切換] 第 %d 次鎖定 TX/RX 失敗 (%s)，等待 1 秒讓 USRP 釋放後重試 ...\n', ...
+                    attempt, last_err);
+                pause(1.0);
+                % 重新建立物件以確保底層串流狀態乾淨
+                radio.tx = comm.SDRuTransmitter( ...
+                    'Platform',            'N200/N210/USRP2', ...
+                    'IPAddress',           cfg.usrp_ip, ...
+                    'CenterFrequency',     cfg.fc, ...
+                    'Gain',                cfg.gain_tx, ...
+                    'MasterClockRate',     mcr, ...
+                    'InterpolationFactor', decim);
+                radio.rx = comm.SDRuReceiver( ...
+                    'Platform',            'N200/N210/USRP2', ...
+                    'IPAddress',           cfg.usrp_ip, ...
+                    'CenterFrequency',     cfg.fc, ...
+                    'Gain',                cfg.gain_rx, ...
+                    'MasterClockRate',     mcr, ...
+                    'DecimationFactor',    decim, ...
+                    'SamplesPerFrame',     sys.rx_length, ...
+                    'OutputDataType',      'single', ...
+                    'EnableBurstMode',     true, ...
+                    'NumFramesInBurst',    1);
+                if isprop(radio.rx, 'ReceiveAntennaPort')
+                    radio.rx.ReceiveAntennaPort = rx_port;
+                end
+            end
+        end
+    end
+    if locked
         radio.can_keep_locked   = true;
         radio.release_on_switch = false;
         fprintf('[切換] TX 與 RX 物件常駐鎖定成功 (無需 release，TX 分段 = %.2f ms，RX 視窗 = %.2f ms)。\n', ...
             sys.tx_chunk_s * 1e3, sys.rx_length / sys.Fs * 1e3);
-    catch ME
-        try release(radio.tx); catch; end
-        try release(radio.rx); catch; end
+    elseif strcmp(cfg.switch_mode, 'no_release')
+        error('連續 3 次常駐鎖定 TX/RX 皆失敗 (%s)。請確認沒有其他 MATLAB/UHD 程式佔用，必要時重插 USRP 電源。', last_err);
+    else
         radio.can_keep_locked   = false;
         radio.release_on_switch = true;
-        fprintf('[切換] 無法同時鎖定 TX/RX (%s)，自動切換為並行預熱 release 模式。\n', ME.message);
+        fprintf('[切換] 連續 3 次無法同時鎖定 TX/RX (%s)，自動切換為並行預熱 release 模式。\n', last_err);
     end
 end
 end
@@ -397,8 +427,9 @@ end
 function radio = skg_set_release_mode(radio, use_release)
 radio.release_on_switch = logical(use_release);
 if use_release
-    try release(radio.tx); catch; end
-    try release(radio.rx); catch; end
+    try stopTransmission(radio.tx); catch; end
+    try release(radio.tx);          catch; end
+    try release(radio.rx);          catch; end
 end
 end
 

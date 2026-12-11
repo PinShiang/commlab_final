@@ -17,10 +17,17 @@
 %  執行順序: 先在 PC-B 執行 phy_skg_bob.m (等待連線)，再於 PC-A 執行本程式。
 %  ========================================================================
 
+% 先釋放前一次可能殘留的 USRP 物件並卸載底層 UHD MEX，避免前次異常中斷造成 TX busy
+if exist('guard_radio', 'var'), clear guard_radio; end
+if exist('radio', 'var') && isstruct(radio)
+    try if isfield(radio, 'tx'), stopTransmission(radio.tx); release(radio.tx); end; catch; end
+    try if isfield(radio, 'rx'), release(radio.rx); end; catch; end
+end
 clear; close all; clc;
+clear mex;
 
 %% 1. 參數設定 (標註 [需一致] 的參數必須與 phy_skg_bob.m 相同)
-cfg.exp_name        = 'test';  % ★ 每次跑前可自訂場景名稱 (會自動加進 .mat 檔名並同步給 Bob)
+cfg.exp_name        = '1manmove';  % ★ 每次跑前可自訂場景名稱 (會自動加進 .mat 檔名並同步給 Bob)
 cfg.save_dir        = 'dataset';        % .mat 存檔資料夾 (留空 '' 則存在目前資料夾)
 
 cfg.role            = 'alice';
@@ -41,10 +48,10 @@ cfg.num_probes      = 200;              % TDD 回合數 (高速模式約 20~60 H
 cfg.antenna_mode    = 'single_txrx';
 
 % 切換模式 [需一致]:
-%   'auto'       : (推薦) 優先常駐 TX/RX + Burst RX 走硬體 ATR 快切；開跑前自動驗證，失敗才退回並行 release
-%   'no_release' : 強制全程常駐不 release (不做開跑前測試)
+%   'no_release' : (推薦) 強制全程常駐不 release，不做開跑前 ATR 測試
+%   'auto'       : 優先常駐 TX/RX + Burst RX 走硬體 ATR 快切；開跑前自動驗證，失敗才退回並行 release
 %   'release'    : 強制每次切換 release (仍套用並行預熱 + 高取樣率優化)
-cfg.switch_mode     = 'auto';
+cfg.switch_mode     = 'no_release';
 
 % 固定增益 (不可用 AGC)。兩台都是 2920，建議兩端設成一樣；若 Fs 升至 5 MHz 後 SNR 偏低可適度調高至 15~20 dB
 cfg.gain_tx         = 10;               % USRP-2920 TX Gain (0 ~ 31.5 dB)
@@ -95,31 +102,6 @@ fprintf('             製造通道衰落，觀察雙向 RSS 是否同步起伏�
 fprintf('             (高速模式每回合約 15~40 ms，正常揮手即可完整追蹤衰落)\n');
 fprintf('====================================================================\n');
 input('兩邊都準備好後，請按 Enter 開始 TDD 探測 ... ', 's');
-
-%% 3.5 單天線常駐 ATR 快切自檢 (僅在 single_txrx + auto + 雙端皆可鎖定時執行)
-if strcmp(cfg.antenna_mode, 'single_txrx') && strcmp(cfg.switch_mode, 'auto') && ~radio.release_on_switch
-    fprintf('[快切驗證] 測試單天線常駐模式 (TX/RX 硬體 ATR 自動切換) ...\n');
-    t_atr = tic;
-    skg_flush(conn);
-    skg_send(conn, struct('cmd', 'ATR_TEST'));
-    m_ab_t = skg_tx_until_msg(radio, conn, sys, sys.bank(1).tx_chunk, 0.8);
-    use_fast = false;
-    if skg_is_msg(m_ab_t, 'ATR_AB') && m_ab_t.ok
-        skg_send(conn, struct('cmd', 'ATR_BA'));
-        [ok_ba_t, ~, ~] = skg_capture(sys, radio, 3, 0.6);
-        skg_send(conn, struct('cmd', 'ATR_BA_DONE', 'ok', logical(ok_ba_t)));
-        use_fast = ok_ba_t;
-    end
-    skg_send(conn, struct('cmd', 'ATR_RESULT', 'use_fast', logical(use_fast)));
-    ack_atr = skg_recv(conn, 5); %#ok<NASGU>
-    if use_fast
-        fprintf('[快切驗證] 雙向單天線 ATR 硬體快切成功！(耗時 %.1f ms，全程免 release)\n', toc(t_atr)*1e3);
-    else
-        radio = skg_set_release_mode(radio, true);
-        fprintf('[快切驗證] 此硬體/驅動在 TX 常駐時無法由 TX/RX 接收，自動改用並行預熱 release 模式。\n');
-        fprintf('           (提示: 若在 RX2 加接第 2 支天線並改用 dual_rx2，可達零 release 最高速)\n');
-    end
-end
 
 cap_timeout = cfg.cap_timeout_s;
 if radio.release_on_switch
@@ -367,23 +349,67 @@ zero_chunk = complex(zeros(size(sys.bank(1).tx_chunk), 'single'));
 if strcmp(cfg.switch_mode, 'release')
     radio.can_keep_locked   = false;
     radio.release_on_switch = true;
-    try radio.tx(zero_chunk); release(radio.tx); catch; end
-    try radio.rx();           release(radio.rx); catch; end
+    try radio.tx(zero_chunk); stopTransmission(radio.tx); release(radio.tx); catch; end
+    try radio.rx();           release(radio.rx);                             catch; end
     fprintf('[切換] 使用者指定 release 模式。\n');
 else
-    try
-        radio.tx(zero_chunk);
-        radio.rx();
+    locked = false;
+    last_err = '';
+    for attempt = 1:3
+        try
+            radio.tx(zero_chunk);
+            radio.rx();
+            % 空讀 2 幀清空上次殘留的 UDP / USRP buffer
+            for k_fl = 1:2
+                radio.rx();
+            end
+            locked = true;
+            break;
+        catch ME
+            last_err = ME.message;
+            try stopTransmission(radio.tx); catch; end
+            try release(radio.tx);          catch; end
+            try release(radio.rx);          catch; end
+            if attempt < 3
+                fprintf('[切換] 第 %d 次鎖定 TX/RX 失敗 (%s)，等待 1 秒讓 USRP 釋放後重試 ...\n', ...
+                    attempt, last_err);
+                pause(1.0);
+                % 重新建立物件以確保底層串流狀態乾淨
+                radio.tx = comm.SDRuTransmitter( ...
+                    'Platform',            'N200/N210/USRP2', ...
+                    'IPAddress',           cfg.usrp_ip, ...
+                    'CenterFrequency',     cfg.fc, ...
+                    'Gain',                cfg.gain_tx, ...
+                    'MasterClockRate',     mcr, ...
+                    'InterpolationFactor', decim);
+                radio.rx = comm.SDRuReceiver( ...
+                    'Platform',            'N200/N210/USRP2', ...
+                    'IPAddress',           cfg.usrp_ip, ...
+                    'CenterFrequency',     cfg.fc, ...
+                    'Gain',                cfg.gain_rx, ...
+                    'MasterClockRate',     mcr, ...
+                    'DecimationFactor',    decim, ...
+                    'SamplesPerFrame',     sys.rx_length, ...
+                    'OutputDataType',      'single', ...
+                    'EnableBurstMode',     true, ...
+                    'NumFramesInBurst',    1);
+                if isprop(radio.rx, 'ReceiveAntennaPort')
+                    radio.rx.ReceiveAntennaPort = rx_port;
+                end
+            end
+        end
+    end
+    if locked
         radio.can_keep_locked   = true;
         radio.release_on_switch = false;
         fprintf('[切換] TX 與 RX 物件常駐鎖定成功 (無需 release，TX 分段 = %.2f ms，RX 視窗 = %.2f ms)。\n', ...
             sys.tx_chunk_s * 1e3, sys.rx_length / sys.Fs * 1e3);
-    catch ME
-        try release(radio.tx); catch; end
-        try release(radio.rx); catch; end
+    elseif strcmp(cfg.switch_mode, 'no_release')
+        error('連續 3 次常駐鎖定 TX/RX 皆失敗 (%s)。請確認沒有其他 MATLAB/UHD 程式佔用，必要時重插 USRP 電源。', last_err);
+    else
         radio.can_keep_locked   = false;
         radio.release_on_switch = true;
-        fprintf('[切換] 無法同時鎖定 TX/RX (%s)，自動切換為並行預熱 release 模式。\n', ME.message);
+        fprintf('[切換] 連續 3 次無法同時鎖定 TX/RX (%s)，自動切換為並行預熱 release 模式。\n', last_err);
     end
 end
 end
@@ -392,8 +418,9 @@ end
 function radio = skg_set_release_mode(radio, use_release)
 radio.release_on_switch = logical(use_release);
 if use_release
-    try release(radio.tx); catch; end
-    try release(radio.rx); catch; end
+    try stopTransmission(radio.tx); catch; end
+    try release(radio.tx);          catch; end
+    try release(radio.rx);          catch; end
 end
 end
 

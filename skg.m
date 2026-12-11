@@ -187,9 +187,17 @@ function radio = create_radio(cfg, sys)
         fprintf('[TX] transmitRepeat 背景發射：啟動 %.1f ms，停止 %.1f ms (中位數)\n', ...
             radio.tx_start_ms, radio.tx_stop_ms);
     else
-        fprintf('[TX] 使用 tx() 串流模式 (每次 %d 個週期，與 RX 讀取交錯)。\n', sys.tx_short_cycles);
+        % 實測：第一次 tx() 要 ~2.6 s 建立串流 (只有一次)，之後每次 tx() < 3 ms。
+        % 所以開機時先送一段零把 TX 鎖定，之後整個實驗 TX 物件都不 release。
+        t = tic;
+        radio.tx(complex(zeros(sys.tx_short_cycles * sys.tx_cycle_len, 1)));
+        radio.tx_start_ms = toc(t) * 1e3;
+        fprintf('[TX] tx() 串流模式 (每次 %d 個週期，與 RX 讀取交錯)，TX 鎖定耗時 %.0f ms。\n', ...
+            sys.tx_short_cycles, radio.tx_start_ms);
     end
-    skg.drain(radio, sys, 2);
+    % TX 建立期間 RX buffer 累積了好幾秒的舊資料，讀到變成即時資料為止
+    n = skg.drain(radio, sys, 10);
+    fprintf('[RX] 清掉 %d 個舊視窗，RX 已是即時資料。\n', n);
 end
 
 
@@ -635,7 +643,7 @@ function final_report(L, sys, cfg, radio)
     fprintf('  Bob 啟動 B->A 發射            : %7.1f\n', md(L.bob_txs_ms));
     fprintf('  Alice 停止發射 -> 抓到 Frame  : %7.1f   (平均讀 %.1f 個視窗)\n', md(L.ba_cap_ms), mean(L.n_win_ba(idx), 'omitnan'));
     if nargin >= 4 && ~isempty(radio)
-        fprintf('  [開機量測] transmitRepeat 啟動 / 停止 : %.1f / %.1f ms\n', radio.tx_start_ms, radio.tx_stop_ms);
+        fprintf('  [開機量測] TX 啟動 %.1f ms (repeat 模式每次都要；stream 模式只有開機一次)\n', radio.tx_start_ms);
     end
     fprintf('  RX 視窗長度                   : %d 點 = %.1f ms\n', sys.rx_length, sys.win_s * 1e3);
     if max(ra)-min(ra) < 1.5 && max(rb)-min(rb) < 1.5

@@ -36,7 +36,7 @@ cfg.num_probes      = 50;               % TDD 回合數 (Bob 會自動採用這�
 cfg.antenna_mode    = 'dual_rx2';       % [需一致] v2 只支援 dual_rx2
 
 % 發射方式: 'auto' (有 transmitRepeat 就用) | 'repeat' (強制 transmitRepeat) | 'stream' (強制 tx() 串流)
-cfg.tx_method       = 'auto';
+cfg.tx_method       = 'stream';         % [建議一致] 'stream' (tx() 串流，預設) | 'repeat' (transmitRepeat，實測每次啟動 ~2.7 s，很慢) | 'auto'
 cfg.rx_cycles       = 2;                % RX 視窗 = 200 + rx_cycles * 4048 點 (2 -> 8.3 ms)
 
 % 固定增益 (不可用 AGC)，讓 RSS 落在約 -35 ~ -20 dBFS

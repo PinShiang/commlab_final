@@ -28,7 +28,7 @@ cfg.Fs              = 1e6;              % [需一致]
 cfg.n_syms          = 20;               % [需一致]
 cfg.antenna_mode    = 'dual_rx2';       % [需一致] v2 只支援 dual_rx2
 
-cfg.tx_method       = 'auto';           % 'auto' | 'repeat' | 'stream'
+cfg.tx_method       = 'stream';         % [建議一致] 'stream' (tx() 串流，預設) | 'repeat' (transmitRepeat，實測每次啟動 ~2.7 s，很慢) | 'auto'
 cfg.rx_cycles       = 2;                % RX 視窗 = 200 + rx_cycles * 4048 點
 
 cfg.gain_tx         = 10;               % USRP-2920 TX Gain (0 ~ 31.5 dB)

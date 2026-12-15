@@ -71,6 +71,7 @@ cfg.cap_timeout_s     = 1.5;
 cfg.data_timeout_s    = 8.0;
 cfg.max_round_retries = 5;
 cfg.plot_interval_s   = 0.15;
+cfg.enable_stage_plots = true;          % 每個階段完成後自動彈出並儲存視覺化圖表至 results_e2e/
 
 %% 2. 建立 OFDM 系統與本機 USRP-2920
 sys   = skg_ofdm_phy('create_system', cfg.Fs, cfg.n_syms);
@@ -269,6 +270,9 @@ while ~key_established
         m_gate.std_db, m_gate.range_db, m_gate.tc_sec, m_gate.ds_step, char(m_gate.gate_reason));
 
     if ~(pre_a.gate_pass && logical(m_gate.gate_pass))
+        if cfg.enable_stage_plots
+            skg_e2e_visualize('stage2_preprocess', 'Alice', pre_a, cfg.save_dir);
+        end
         fprintf('\n  [REFUSED] 通道動態性/隨機性不足，系統依安全原則拒絕產鑰！\n');
         ans_re = strtrim(lower(input('  要重新執行通道探測嗎？(y/n) [y]: ', 's')));
         if isempty(ans_re) || strcmp(ans_re, 'y')
@@ -286,6 +290,9 @@ while ~key_established
     pre_a = skg_single_preprocess(rss_local(ok_idx), H_local(:, ok_idx), probe_rate_hz, pre_opts);
     fprintf('  -> 門檻通過 [ACCEPT]！雙端同步降取樣步長 D = %d (Tp = %.2f s)，特徵長度 = %d\n', ...
         ds_shared, ds_shared / probe_rate_hz, numel(pre_a.feat));
+    if cfg.enable_stage_plots
+        skg_e2e_visualize('stage2_preprocess', 'Alice', pre_a, cfg.save_dir);
+    end
 
     %% Stage 3: 單端量化 + 僅交換 Guard-band 保留索引遮罩
     fprintf('\n--- Stage 3: 單端量化與 Guard-band 索引交集 (不洩漏位元) ---\n');
@@ -301,6 +308,9 @@ while ~key_established
     q_a = skg_single_quantize(pre_a.feat, q_opts, m_qm.keep_mask);
     fprintf('  -> 量化方法=%s (alpha=%.2f)，雙端交集保留率 = %.1f%%，原始量化位元 = %d bits\n', ...
         q_a.method, q_a.alpha, q_a.keep_ratio * 100, q_a.n_bits);
+    if cfg.enable_stage_plots
+        skg_e2e_visualize('stage3_quantize', 'Alice', pre_a, q_loc_a, q_a, m_qm.keep_mask, cfg.save_dir);
+    end
 
     %% Stage 4: 資訊協商 (Syndrome / Secure Sketch + CRC-8 驗證)
     fprintf('\n--- Stage 4: 資訊協商 (%s Syndrome + CRC-8 驗證) ---\n', upper(cfg.ecc_method));
@@ -319,6 +329,9 @@ while ~key_established
     fprintf('  -> 區塊存活 = %d / %d (%.1f%%) | Bob ECC 修正位元 = %d (估計原始 KDR = %.2f%%) | 協商後位元 = %d bits\n', ...
         rec_a.n_blocks_ok, rec_a.n_blocks, 100 * rec_a.n_blocks_ok / max(rec_a.n_blocks, 1), ...
         rec_a.n_err_corrected, rec_a.est_raw_kdr * 100, numel(rec_a.bits_out));
+    if cfg.enable_stage_plots
+        skg_e2e_visualize('stage4_reconcile', 'Alice', rec_a, cfg.save_dir);
+    end
 
     %% Stage 5 & 6: 隱私放大 (SHA-256)、64-bit 雜湊標籤驗證與 NIST SP 800-22
     fprintf('\n--- Stage 5 & 6: 隱私放大 (SHA-256)、金鑰驗證與 NIST 檢測 ---\n');
@@ -351,6 +364,9 @@ while ~key_established
         end
         fprintf('  ====================================================================\n');
         key_established = true;
+        if cfg.enable_stage_plots
+            skg_e2e_visualize('stage5_privacy_nist', 'Alice', rec_a, pa_a, nist_res, char(m_ver.verify_tag), net_kgr_bps, cfg.save_dir);
+        end
 
         % 儲存本次 Alice 端紀錄
         if ~exist(cfg.save_dir, 'dir'), mkdir(cfg.save_dir); end
@@ -410,7 +426,10 @@ if key_established
         fprintf('    MAC   (64-bit)  : %s\n', pkt.mac_hex);
 
         % 2. 調變為 OFDM QPSK 波形並透過 USRP-2920 空中發射
-        tx_chunk = skg_ofdm_phy('build_data_frame', sys, pkt.raw_bytes);
+        [tx_chunk, tx_wave] = skg_ofdm_phy('build_data_frame', sys, pkt.raw_bytes);
+        if cfg.enable_stage_plots
+            skg_e2e_visualize('stage7_encrypt_tx', 'Alice', pt_in, pkt, tx_wave, sys, cfg.save_dir);
+        end
         skg_ofdm_phy('tcp_flush', conn);
         skg_ofdm_phy('tcp_send', conn, struct('cmd', 'ENC_GO', 'msg_idx', msg_idx));
         fprintf('  -> 正在透過 USRP-2920 (925 MHz OFDM) 空中發射加密封包 ...\n');

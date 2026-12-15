@@ -414,6 +414,7 @@ if numel(raw_bytes) >= 20 && raw_bytes(1) == uint8(83) && raw_bytes(2) == uint8(
         res.cfo_hz      = r.cfo_hz;
         res.rss_td_dbfs = r.rss_td_dbfs;
         res.n_fec_fixed = n_fixed;
+        res.Y_final     = r.Y_final;
     end
 end
 end
@@ -447,6 +448,7 @@ while toc(t0) < timeout_s
             res.cfo_hz      = r.cfo_hz;
             res.rss_td_dbfs = r.rss_td_dbfs;
             res.n_fec_fixed = n_fixed;
+            res.Y_final     = r.Y_final;
             return;
         end
     end

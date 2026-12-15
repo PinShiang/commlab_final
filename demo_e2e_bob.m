@@ -47,6 +47,7 @@ cfg.tx_timeout_s    = 6.0;
 cfg.data_timeout_s  = 8.0;
 cfg.idle_timeout_s  = 600;
 cfg.plot_interval_s = 0.15;
+cfg.enable_stage_plots = true;          % 每個階段完成後自動彈出並儲存視覺化圖表至 results_e2e/
 
 %% 2. 建立 OFDM 系統與本機 USRP-2920
 sys   = skg_ofdm_phy('create_system', cfg.Fs, cfg.n_syms);
@@ -237,6 +238,9 @@ while true
                 m.std_db, m.range_db, m.tc_sec, m.ds_step, char(m.gate_reason));
             if ~(pre_b.gate_pass && logical(m.gate_pass))
                 fprintf('  [REFUSED] 通道動態性/隨機性不足，已拒絕產鑰！等待 Alice 指示 ...\n');
+                if cfg.enable_stage_plots
+                    skg_e2e_visualize('stage2_preprocess', 'Bob', pre_b, cfg.save_dir);
+                end
             end
 
         case 'QUANT_MASK'
@@ -252,6 +256,10 @@ while true
             q_b = skg_single_quantize(pre_b.feat, q_opts, m.keep_mask);
             fprintf('  -> 同步降取樣步長 D = %d | 雙端交集保留率 = %.1f%% | 原始量化位元 = %d bits\n', ...
                 pre_opts.ds_step_shared, q_b.keep_ratio * 100, q_b.n_bits);
+            if cfg.enable_stage_plots
+                skg_e2e_visualize('stage2_preprocess', 'Bob', pre_b, cfg.save_dir);
+                skg_e2e_visualize('stage3_quantize',   'Bob', pre_b, q_loc_b, q_b, m.keep_mask, cfg.save_dir);
+            end
 
         case 'RECON_SYN'
             fprintf('\n--- Stage 4: 資訊協商 (Syndrome 解碼糾錯 + CRC-8 驗證) ---\n');
@@ -262,6 +270,9 @@ while true
             fprintf('  -> 區塊存活 = %d / %d (%.1f%%) | ECC 修正位元 = %d (估計原始 KDR = %.2f%%) | 協商後位元 = %d bits\n', ...
                 rec_b.n_blocks_ok, rec_b.n_blocks, 100 * rec_b.n_blocks_ok / max(rec_b.n_blocks, 1), ...
                 rec_b.n_err_corrected, rec_b.est_raw_kdr * 100, numel(rec_b.bits_out));
+            if cfg.enable_stage_plots
+                skg_e2e_visualize('stage4_reconcile', 'Bob', rec_b, cfg.save_dir);
+            end
 
         case 'KEY_VERIFY'
             fprintf('\n--- Stage 5 & 6: 隱私放大 (SHA-256)、金鑰驗證與 NIST 檢測 ---\n');
@@ -288,6 +299,9 @@ while true
                 end
                 fprintf('  ====================================================================\n');
                 fprintf('  已進入 Stage 7：等待 Alice 透過 USRP 925 MHz OFDM 傳送加密訊息 ...\n');
+                if cfg.enable_stage_plots
+                    skg_e2e_visualize('stage5_privacy_nist', 'Bob', rec_b, pa_b, nist_res, char(m.verify_tag), net_kgr_bps, cfg.save_dir);
+                end
 
                 if ~exist(cfg.save_dir, 'dir'), mkdir(cfg.save_dir); end
                 save_path = fullfile(cfg.save_dir, sprintf('e2e_bob_%s.mat', char(skg_cfg.run_timestamp)));
@@ -324,6 +338,9 @@ while true
                 fprintf('  [Bob 正確金鑰解密] MAC=%-4s : %s\n', ternary(dec_bob.mac_ok, 'PASS', 'FAIL'), dec_bob.plaintext);
                 fprintf('  [Eve 錯誤金鑰嘗試] MAC=%-4s : %s  (無法破解!)\n', ternary(dec_eve.mac_ok, 'PASS', 'FAIL'), dec_eve.plaintext);
                 fprintf('  ------------------------------------------------------------------\n');
+                if cfg.enable_stage_plots
+                    skg_e2e_visualize('stage7_decrypt_rx', 'Bob', res_d, dec_bob, dec_eve, cfg.save_dir);
+                end
             else
                 skg_ofdm_phy('tcp_send', server, struct('cmd', 'ENC_ACK', 'ok', false, ...
                     'mac_ok', false, 'snr_db', -Inf, 'n_fec_fixed', 0));

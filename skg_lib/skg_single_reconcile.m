@@ -221,6 +221,12 @@ switch method
         res.n_err_corrected = n_err_ok;
         res.est_raw_kdr     = est_kdr;
         res.sec_rate        = k / n;
+        res.X_blocks        = Xb;
+        res.X_corr          = Xb_corr;
+        res.E_hat           = E_hat;
+        res.n_err_per_blk   = sum(E_hat, 2).';
+        res.syndromes_a     = syn_a(:).';
+        res.dS_int          = (dS * weights).';
 
     otherwise
         error('不支援的協商方法: %s', method);
@@ -265,6 +271,9 @@ res.blk_pass        = blk_pass;
 res.n_err_corrected = double(ack_msg.n_err_corrected);
 res.est_raw_kdr     = est_kdr;
 res.sec_rate        = pkg.sec_rate;
+res.X_blocks        = pkg.X_blocks;
+res.syndromes       = pkg.msg.syndromes;
+res.crcs            = pkg.msg.crcs;
 end
 
 

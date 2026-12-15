@@ -109,6 +109,8 @@ hdr    = [uint8([83, 75]), nonce, len_hi, len_lo];   % 'SK' + nonce(8) + len(2)
 mac    = compute_mac8(key_hex, [hdr, ct]);
 
 pkt.raw_bytes  = [hdr, ct, mac];
+pkt.pt_bytes   = pt_bytes;
+pkt.keystream  = ks;
 pkt.cipher     = ct;
 pkt.cipher_hex = bytes_to_hex(ct);
 pkt.nonce_hex  = bytes_to_hex(nonce);
@@ -153,6 +155,9 @@ pt     = bitxor(ct, ks);
 
 dec.nonce_hex  = bytes_to_hex(nonce);
 dec.cipher_hex = bytes_to_hex(ct);
+dec.cipher     = ct;
+dec.keystream  = ks;
+dec.pt_bytes   = pt;
 dec.mac_ok     = isequal(mac_rx, mac_ex);
 dec.ok         = dec.mac_ok;
 if dec.mac_ok

@@ -44,9 +44,9 @@ cfg.gain_tx         = 10;               % USRP-2920 TX Gain (0 ~ 31.5 dB)
 cfg.gain_rx         = 10;               % USRP-2920 RX Gain (0 ~ 31.5 dB)
 
 % --- PHY-SKG 演算法參數 (會透過 HELLO 自動同步給 Bob) ---
-cfg.num_probes      = 400;              % TDD 探測回合數 (約 5~8 秒；若選 RSS 模式建議 >= 800)
-cfg.feature_mode    = 'csi';            % 'csi' (OFDM 多子載波，產鑰快，推薦 Demo) | 'rss'
-cfg.num_subcarriers = 13;               % CSI 模式挑選子載波數 M (1..52，建議 8~13)
+cfg.num_probes      = 600;              % TDD 探測回合數 (純 RSS / 單一通道值建議 600~800 以累積足夠獨立位元)
+cfg.feature_mode    = 'rss';            % 'rss' (每時間點取 1 個全頻平均能量，無頻域冗餘且 SNR 最高) | 'csi'
+cfg.num_subcarriers = 1;                % 若改用 'csi' 模式，挑選之子載波數 M (平坦衰落建議設 1)
 cfg.lpf_type        = 'butter';         % 'butter' | 'movmean' | 'none'
 cfg.lpf_cutoff_hz   = 1.5;              % LPF 截止頻率 (Hz)
 cfg.lpf_order       = 3;
@@ -57,14 +57,14 @@ cfg.gate_min_range  = 4.0;              % 隨機性門檻：最小動態範圍 (
 cfg.gate_max_tc_s   = 2.5;              % 隨機性門檻：最大相干時間 T_c (秒)
 cfg.resample_mult   = 1.0;              % 依相干時間降取樣倍數 (T_p >= 1.0 * T_c)
 
-cfg.quant_method    = '1bit_guard';     % '1bit_guard' | '2bit_cdf'
-cfg.quant_alpha     = 0.25;             % Guard-band 寬度 alpha
+cfg.quant_method    = '2bit_cdf';       % '2bit_cdf' (每獨立時間點抽 2 bits，效率加倍) | '1bit_guard'
+cfg.quant_alpha     = 0.10;             % Guard-band 寬度 alpha (2bit_cdf 建議 0.10；1bit_guard 建議 0.25)
 cfg.quant_win_len   = 0;                % 0 = 全域門檻
 
 cfg.ecc_method      = 'bch157';         % 'bch157' (推薦，可糾 2 bit) | 'hamming74' | 'crc' | 'none'
 cfg.verify_blocks   = true;             % ECC 後加上 CRC-8 驗證丟棄超標區塊，確保 KDR = 0
-cfg.target_key_bits = 128;              % 目標金鑰長度 (128 或 256；0 = 依安全熵自動輸出最大值)
-cfg.min_key_bits    = 64;               % 允許進入加密 Demo 的最低金鑰長度
+cfg.target_key_bits = 0;                % 0 = 依剩餘安全熵自動輸出最大金鑰長度 (64/128/256 bits)
+cfg.min_key_bits    = 32;               % 允許進入加密 Demo 的最低金鑰長度
 
 % --- 逾時與繪圖 ---
 cfg.cap_timeout_s     = 1.5;

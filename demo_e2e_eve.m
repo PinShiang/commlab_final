@@ -86,9 +86,10 @@ end
 function save_path = run_live_eve(save_dir)
 save_path = '';
 
-% --- 1. Eve 硬體參數 [須與 Alice / Bob 一致] ---
+% --- 1. Eve 硬體與連線參數 [須與 Alice / Bob 一致] ---
 cfg.role            = 'eve';
-cfg.eve_tcp_port    = 50001;            % [需與 Alice cfg.eve_tcp_port 一致] 公開 TCP 竊聽埠
+cfg.bob_pc_ip       = '192.168.0.109';  % ★ 請改成 PC-B (Bob) 的 IP；留空 '' 則為純 RF 監聽
+cfg.eve_tcp_port    = 50001;            % [需與 Bob cfg.eve_tcp_port 一致] 公開 TCP 竊聽埠
 cfg.usrp_ip         = '192.168.10.2';   % Eve 本機 USRP-2920 IP
 cfg.save_dir        = save_dir;
 
@@ -123,23 +124,21 @@ cfg.rx_poll_s       = 0.05;             % 每次呼叫 capture_any_probe 的輪�
 cfg.plot_interval_s = 0.15;             % 即時繪圖更新間隔 (秒)
 cfg.run_timestamp   = char(datetime('now', 'Format', 'yyyyMMdd_HHmmss'));
 
-% --- 4. 建立 OFDM 系統、RX-Only USRP 與非阻塞 TCP 竊聽伺服器 ---
+% --- 4. 建立 OFDM 系統、RX-Only USRP 與公開 TCP 竊聽連線 (使用 Base MATLAB 內建 tcpclient) ---
 sys   = skg_ofdm_phy('create_system', cfg.Fs, cfg.n_syms);
 radio = skg_ofdm_phy('create_rx_radio', cfg, sys);
 guard_radio = onCleanup(@() skg_ofdm_phy('release_radio', radio)); %#ok<NASGU>
 
-eve_server = tcpserver("0.0.0.0", cfg.eve_tcp_port, 'Timeout', 1);
-configureTerminator(eve_server, "LF");
-guard_srv = onCleanup(@() clear_server_safe(eve_server)); %#ok<NASGU>
+eve_tcp   = eve_tcp_connect(cfg.bob_pc_ip, cfg.eve_tcp_port);
+guard_srv = onCleanup(@() eve_tcp_close(eve_tcp)); %#ok<NASGU>
 
 fprintf('========================================================================\n');
-fprintf('  [Eve] 空中被動竊聽 (RX-Only) + 公開 TCP 監聽已啟動 (Port %d)\n', cfg.eve_tcp_port);
+fprintf('  [Eve] 空中被動竊聽 (RX-Only) + 公開 TCP 竊聽已啟動 (TCP=%s)\n', eve_tcp.kind);
 fprintf('  RF 設定 : fc = %.1f MHz (lambda/2 ≈ %.1f cm), Fs = %.1f MSps, Gain_RX = %.1f dB\n', ...
     cfg.fc/1e6, (3e8 / cfg.fc / 2) * 100, cfg.Fs/1e6, cfg.gain_rx);
-fprintf('  提示    : 1. 請將 Eve 天線擺放於距離 Alice / Bob 超過 20 cm 處。\n');
-fprintf('            2. 若在 Alice 端設定 cfg.eve_pc_ip = <本機 IP>，Eve 會自動同步\n');
-fprintf('               公開參數與 Guard-band 遮罩並即時量化出 Bit Sequence！\n');
-fprintf('            3. 即使未連 TCP，Eve 仍會純被動完成空中擷取與本地量化。\n');
+fprintf('  提示    : 1. 請先在 PC-B 執行 demo_e2e_bob，再執行本程式 demo_e2e_eve。\n');
+fprintf('            2. 請將 Eve 天線擺放於距離 Alice / Bob 超過 20 cm 處。\n');
+fprintf('            3. 連上 Bob Port %d 後會自動竊聽公開參數與遮罩並即時量化出 Bit Sequence。\n', cfg.eve_tcp_port);
 fprintf('========================================================================\n');
 
 n_sc       = numel(sys.used_sc);
@@ -177,13 +176,14 @@ while ~stop_all
         end
 
         % 非阻塞檢查公開 TCP 是否有新訊息 (HELLO / EVE_STAGE2 / EVE_STAGE3 / REPROBE / END)
-        if eve_server.Connected && ~tcp_linked
+        [eve_tcp, msgs] = eve_tcp_poll(eve_tcp);
+        if eve_tcp.connected && ~tcp_linked
             tcp_linked = true;
-            fprintf('  [Eve TCP] 已接上 Alice 公開通道轉發 (%s)！\n', eve_server.ClientAddress);
+            fprintf('  [Eve TCP] 已接上 Bob 公開通道轉發 (%s)！\n', eve_tcp.peer_addr);
         end
-        while eve_server.Connected && eve_server.NumBytesAvailable > 0
-            m = skg_ofdm_phy('tcp_recv', eve_server, 0.2);
-            if isempty(m) || ~isfield(m, 'cmd'), break; end
+        for mi = 1:numel(msgs)
+            m = msgs{mi};
+            if isempty(m) || ~isfield(m, 'cmd'), continue; end
             switch char(m.cmd)
                 case 'HELLO'
                     skg_cfg = m;
@@ -305,19 +305,26 @@ while ~stop_all
     % 若有連 TCP，繼續等 EVE_STAGE3 (最多 15 秒) 以拿到 Alice/Bob 的公開交集遮罩
     if tcp_linked && isempty(stage3_msg) && ~stop_all
         t_w3 = tic;
-        while isempty(stage3_msg) && toc(t_w3) < 15 && eve_server.Connected
-            m3 = skg_ofdm_phy('tcp_recv', eve_server, 0.5);
-            if isempty(m3) || ~isfield(m3, 'cmd'), continue; end
-            if strcmp(char(m3.cmd), 'EVE_STAGE3')
-                stage3_msg = m3;
-                fprintf('  [Eve TCP] 竊聽到 Stage 3 公開交集遮罩 shared_keep (保留 %d / %d 點)！\n', ...
-                    nnz(m3.shared_keep), numel(m3.shared_keep));
-            elseif strcmp(char(m3.cmd), 'REPROBE')
-                got_reprobe = true;
-                break;
-            elseif strcmp(char(m3.cmd), 'END')
-                stop_all = true;
-                break;
+        while isempty(stage3_msg) && toc(t_w3) < 15 && eve_tcp.connected
+            [eve_tcp, msgs3] = eve_tcp_poll(eve_tcp);
+            if isempty(msgs3)
+                pause(0.05);
+                continue;
+            end
+            for mi = 1:numel(msgs3)
+                m3 = msgs3{mi};
+                if isempty(m3) || ~isfield(m3, 'cmd'), continue; end
+                if strcmp(char(m3.cmd), 'EVE_STAGE3')
+                    stage3_msg = m3;
+                    fprintf('  [Eve TCP] 竊聽到 Stage 3 公開交集遮罩 shared_keep (保留 %d / %d 點)！\n', ...
+                        nnz(m3.shared_keep), numel(m3.shared_keep));
+                elseif strcmp(char(m3.cmd), 'REPROBE')
+                    got_reprobe = true;
+                    break;
+                elseif strcmp(char(m3.cmd), 'END')
+                    stop_all = true;
+                    break;
+                end
             end
         end
     end
@@ -424,6 +431,7 @@ while ~stop_all
     fprintf('  [Eve] 已存檔至：%s\n', save_path);
     break;
 end
+eve_tcp_close(eve_tcp);
 end
 
 
@@ -651,8 +659,8 @@ hfig2 = plot_bit_sequence_comparison(q_a.bits, q_b.bits, q_ae, q_be, kdr_ab, kdr
 if ~exist(save_dir, 'dir'), mkdir(save_dir); end
 out_png1 = fullfile(save_dir, 'e2e_eve_vs_alice_bob.png');
 out_png2 = fullfile(save_dir, 'e2e_eve_bit_comparison.png');
-exportgraphics(hfig1, out_png1, 'Resolution', 180);
-exportgraphics(hfig2, out_png2, 'Resolution', 180);
+save_fig_png(hfig1, out_png1);
+save_fig_png(hfig2, out_png2);
 fprintf('  [圖表] 已儲存通道比對圖至      ：%s\n', out_png1);
 fprintf('  [圖表] 已儲存 Bit Sequence 圖至：%s\n', out_png2);
 end
@@ -780,7 +788,16 @@ xlabel('Quantized Bit Index');
 title('[Eve] Quantized Bit Sequence Barcode (Light = 0, Dark = 1)', 'FontWeight', 'bold');
 
 if ~exist(save_dir, 'dir'), mkdir(save_dir); end
-exportgraphics(hfig, fullfile(save_dir, 'e2e_eve_quantize.png'), 'Resolution', 150);
+save_fig_png(hfig, fullfile(save_dir, 'e2e_eve_quantize.png'));
+end
+
+
+function save_fig_png(hfig, out_path)
+if exist('exportgraphics', 'file') == 2
+    exportgraphics(hfig, out_path, 'Resolution', 180);
+else
+    saveas(hfig, out_path);
+end
 end
 
 
@@ -812,8 +829,47 @@ set(h.ttl, 'String', sprintf('[Eve] Sniffed Round %d | h_{AE}: %d pts (std=%.2f 
 drawnow limitrate;
 end
 
-function clear_server_safe(srv) %#ok<INUSD>
-try clear srv; catch; end
+function tcp = eve_tcp_connect(bob_ip, port)
+% 使用 Base MATLAB 內建 tcpclient 連上 Bob 的公開通道轉發埠 (不需 Instrument Control Toolbox / Java)
+tcp = struct('kind', 'RF-Only', 'conn', [], 'connected', false, 'peer_addr', '');
+bob_ip = strtrim(char(bob_ip));
+if isempty(bob_ip)
+    fprintf('[Eve TCP] cfg.bob_pc_ip 留空，使用純 RF 空中被動監聽模式。\n');
+    return;
+end
+try
+    conn = tcpclient(bob_ip, port, 'ConnectTimeout', 3, 'Timeout', 1);
+    configureTerminator(conn, "LF");
+    tcp.kind      = sprintf('tcpclient -> %s:%d', bob_ip, port);
+    tcp.conn      = conn;
+    tcp.connected = true;
+    tcp.peer_addr = sprintf('%s:%d', bob_ip, port);
+    fprintf('[Eve TCP] 已連上 Bob 公開通道轉發埠 (%s:%d)！\n', bob_ip, port);
+catch ME
+    fprintf('[Eve TCP] 暫無法連上 Bob (%s:%d: %s)，自動以純 RF 監聽模式執行。\n', ...
+        bob_ip, port, ME.message);
+    fprintf('          (提示：若要啟用公開 TCP 同步，請先在 PC-B 執行 demo_e2e_bob 再跑 demo_e2e_eve)\n');
+end
+end
+
+function [tcp, msgs] = eve_tcp_poll(tcp)
+msgs = {};
+if ~tcp.connected || isempty(tcp.conn)
+    return;
+end
+try
+    while tcp.conn.NumBytesAvailable > 0
+        m = skg_ofdm_phy('tcp_recv', tcp.conn, 0.2);
+        if isempty(m), break; end
+        msgs{end+1} = m; %#ok<AGROW>
+    end
+catch
+    tcp.connected = false;
+end
+end
+
+function eve_tcp_close(tcp) %#ok<INUSD>
+try clear tcp; catch; end
 end
 
 function [r_aligned, H_aligned] = align_eve_series(r_e, H_e, t_e, t_e_round, t_ab, N_ab)

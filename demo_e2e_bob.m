@@ -31,6 +31,7 @@ addpath(fullfile(this_dir, 'skg_lib'));
 %% 1. 本機硬體參數設定 (標註 [需一致] 須與 demo_e2e_alice.m 相同；SKG 參數會自動由 Alice 同步)
 cfg.role            = 'bob';
 cfg.tcp_port        = 50000;            % [需一致] TCP 公開控制通道埠
+cfg.eve_tcp_port    = 50001;            % [需與 Eve 一致] 選填：Eve 公開通道竊聽埠 (不影響雙機執行)
 cfg.usrp_ip         = '192.168.10.2';   % 本機 USRP-2920 IP
 cfg.save_dir        = 'results_e2e';    % 實驗紀錄存檔資料夾
 
@@ -54,15 +55,28 @@ sys   = skg_ofdm_phy('create_system', cfg.Fs, cfg.n_syms);
 radio = skg_ofdm_phy('create_radio', cfg, sys);
 guard_radio = onCleanup(@() skg_ofdm_phy('release_radio', radio));
 
-%% 3. 啟動 TCP Server 等待 Alice 連線
+%% 3. 啟動 TCP Server 等待 Alice 連線 (並同時開啟選填 Eve 公開通道竊聽埠)
 server = tcpserver("0.0.0.0", cfg.tcp_port, 'Timeout', 20);
 configureTerminator(server, "LF");
-fprintf('\n[Bob] 等待 Alice 連線 (TCP port %d) ...\n', cfg.tcp_port);
+
+eve_server = [];
+try
+    eve_server = tcpserver("0.0.0.0", cfg.eve_tcp_port, 'Timeout', 1);
+    configureTerminator(eve_server, "LF");
+    fprintf('\n[Bob] 已開啟 Eve 公開通道監聽埠 (TCP port %d，選填，不影響雙機運作)。\n', cfg.eve_tcp_port);
+catch
+    eve_server = [];
+end
+
+fprintf('[Bob] 等待 Alice 連線 (TCP port %d) ...\n', cfg.tcp_port);
 fprintf('請確認 demo_e2e_alice.m 中的 cfg.bob_pc_ip 指向本機 IP (可用 ipconfig 查詢)。\n');
 while ~server.Connected
     pause(0.1);
 end
 fprintf('[Bob] Alice 已連線 (%s)。\n', server.ClientAddress);
+if ~isempty(eve_server) && eve_server.Connected
+    fprintf('[Bob] 偵測到 Eve 已連上公開通道竊聽埠 (%s)。\n', eve_server.ClientAddress);
+end
 
 %% 4. 狀態變數初始化與主指令迴圈
 skg_cfg     = struct();
@@ -123,6 +137,7 @@ while true
 
             % 自動同步 Alice 的 SKG 參數
             skg_cfg = m;
+            eve_tap(eve_server, m);   % 公開 HELLO 參數同步給 Eve (若有連線)
             attempt_id = 1;
             [rss_local, snr_local, ber_local, dt_ms, t_round, H_local, pending, t_exp, hlv] = ...
                 reset_probe_state(skg_cfg.num_probes, numel(sys.used_sc), attempt_id);
@@ -138,6 +153,7 @@ while true
 
         case 'REPROBE'
             attempt_id = attempt_id + 1;
+            eve_tap(eve_server, struct('cmd', 'REPROBE'));
             [rss_local, snr_local, ber_local, dt_ms, t_round, H_local, pending, t_exp, hlv] = ...
                 reset_probe_state(skg_cfg.num_probes, numel(sys.used_sc), attempt_id);
             fprintf('\n--- [Session #%d] 收到 REPROBE，已重置緩衝區，等待 Alice 開始新一輪探測 ---\n', attempt_id);
@@ -254,6 +270,11 @@ while true
             skg_ofdm_phy('tcp_send', server, struct('cmd', 'QUANT_MASK_ACK', 'keep_mask', double(q_loc_b.keep_mask)));
 
             q_b = skg_single_quantize(pre_b.feat, q_opts, m.keep_mask);
+            % 將公開的降取樣步長與 Guard-band 交集遮罩轉發給 Eve (絕不含任何位元值)
+            eve_tap(eve_server, skg_cfg);
+            eve_tap(eve_server, struct('cmd', 'EVE_STAGE2', 'probe_rate_hz', probe_rate_hz, ...
+                'ds_shared', pre_opts.ds_step_shared, 'gate_pass', true));
+            eve_tap(eve_server, struct('cmd', 'EVE_STAGE3', 'shared_keep', double(q_b.shared_keep)));
             fprintf('  -> 同步降取樣步長 D = %d | 雙端交集保留率 = %.1f%% | 原始量化位元 = %d bits\n', ...
                 pre_opts.ds_step_shared, q_b.keep_ratio * 100, q_b.n_bits);
             fprintf('  [Bob   Quantized Bits (前64b)] %s\n', format_bits_preview(q_b.bits, 64));
@@ -349,6 +370,7 @@ while true
             end
 
         case 'END'
+            eve_tap(eve_server, struct('cmd', 'END'));
             fprintf('\n[Bob] 收到 END，結束端對端 Demo。\n');
             break;
 
@@ -358,6 +380,7 @@ while true
 end
 
 clear server;
+clear eve_server;
 clear guard_radio;
 fprintf('[Bob] 已釋放 USRP 資源。\n');
 
@@ -396,6 +419,12 @@ end
 
 function out = ternary(cond, a, b)
 if cond, out = a; else, out = b; end
+end
+
+function eve_tap(eve_srv, s)
+if ~isempty(eve_srv) && eve_srv.Connected && ~isempty(s)
+    try skg_ofdm_phy('tcp_send', eve_srv, s); catch; end
+end
 end
 
 function str = format_bits_preview(bits, max_n)

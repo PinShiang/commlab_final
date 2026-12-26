@@ -256,6 +256,7 @@ while true
             q_b = skg_single_quantize(pre_b.feat, q_opts, m.keep_mask);
             fprintf('  -> 同步降取樣步長 D = %d | 雙端交集保留率 = %.1f%% | 原始量化位元 = %d bits\n', ...
                 pre_opts.ds_step_shared, q_b.keep_ratio * 100, q_b.n_bits);
+            fprintf('  [Bob   Quantized Bits (前64b)] %s\n', format_bits_preview(q_b.bits, 64));
             if cfg.enable_stage_plots
                 skg_e2e_visualize('stage2_preprocess', 'Bob', pre_b, cfg.save_dir);
                 skg_e2e_visualize('stage3_quantize',   'Bob', pre_b, q_loc_b, q_b, m.keep_mask, cfg.save_dir);
@@ -395,4 +396,18 @@ end
 
 function out = ternary(cond, a, b)
 if cond, out = a; else, out = b; end
+end
+
+function str = format_bits_preview(bits, max_n)
+b = double(bits(:).') ~= 0;
+n = min(numel(b), max_n);
+if n == 0, str = '(empty)'; return; end
+parts = cell(1, ceil(n / 8));
+for k = 1:numel(parts)
+    i1 = (k - 1) * 8 + 1;
+    i2 = min(n, k * 8);
+    parts{k} = char('0' + b(i1:i2));
+end
+str = strjoin(parts, ' ');
+if numel(b) > max_n, str = [str ' ...']; end
 end

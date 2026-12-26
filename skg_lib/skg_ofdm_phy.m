@@ -8,11 +8,13 @@ function varargout = skg_ofdm_phy(action, varargin)
 %   'create_system'      : sys = skg_ofdm_phy('create_system', Fs, n_syms)
 %   'bank_index'         : b   = skg_ofdm_phy('bank_index', dir, p)
 %   'create_radio'       : radio = skg_ofdm_phy('create_radio', cfg, sys)
+%   'create_rx_radio'    : radio = skg_ofdm_phy('create_rx_radio', cfg, sys)
 %   'set_release_mode'   : radio = skg_ofdm_phy('set_release_mode', radio, use_release)
 %   'release_radio'      : skg_ofdm_phy('release_radio', radio)
 %   'tx_until_msg'       : msg = skg_ofdm_phy('tx_until_msg', radio, conn, sys, wave, timeout_s)
 %   'rx_prepare'         : skg_ofdm_phy('rx_prepare', sys, radio)
 %   'capture_probe'      : [ok, res, info] = skg_ofdm_phy('capture_probe', sys, radio, exp_b, timeout_s)
+%   'capture_any_probe'  : [ok, res, bank_id, info] = skg_ofdm_phy('capture_any_probe', sys, radio, timeout_s)
 %   'build_data_frame'   : [tx_chunk, tx_wave] = skg_ofdm_phy('build_data_frame', sys, raw_bytes)
 %   'demod_data_wave'    : [ok, res] = skg_ofdm_phy('demod_data_wave', sys, rx_raw)
 %   'capture_data_frame' : [ok, res, info] = skg_ofdm_phy('capture_data_frame', sys, radio, timeout_s)
@@ -29,6 +31,8 @@ switch lower(action)
         varargout{1} = bank_index(varargin{:});
     case 'create_radio'
         varargout{1} = create_radio(varargin{:});
+    case 'create_rx_radio'
+        varargout{1} = create_rx_radio(varargin{:});
     case 'set_release_mode'
         varargout{1} = set_release_mode(varargin{:});
     case 'release_radio'
@@ -39,6 +43,8 @@ switch lower(action)
         rx_prepare(varargin{:});
     case 'capture_probe'
         [varargout{1:3}] = capture_probe(varargin{:});
+    case 'capture_any_probe'
+        [varargout{1:4}] = capture_any_probe(varargin{:});
     case 'build_data_frame'
         [varargout{1:2}] = build_data_frame(varargin{:});
     case 'demod_data_wave'
@@ -262,20 +268,71 @@ end
 end
 
 
+function radio = create_rx_radio(cfg, sys)
+% 純接收 USRP-2920 物件 (供被動竊聽者 Eve 使用，不啟用 TX，完全零發射)
+mcr   = 100e6;
+decim = mcr / cfg.Fs;
+if abs(decim - round(decim)) > 1e-9 || decim < 4 || decim > 512
+    error('cfg.Fs = %.3g 無法整除 USRP-2920 100 MHz 時脈 (建議 5e6 或 2.5e6)。', cfg.Fs);
+end
+decim = round(decim);
+
+fprintf('確認本機 USRP-2920 (%s) [RX-Only 被動監聽] ...\n', cfg.usrp_ip);
+chk = findsdru(cfg.usrp_ip);
+if ~strcmp(chk.Status, 'Success')
+    error('找不到 USRP-2920 (%s)，Status = %s。請確認網卡 IP 為 192.168.10.1/24。', ...
+        cfg.usrp_ip, chk.Status);
+end
+
+radio.tx = [];
+radio.rx = comm.SDRuReceiver( ...
+    'Platform',            'N200/N210/USRP2', ...
+    'IPAddress',           cfg.usrp_ip, ...
+    'CenterFrequency',     cfg.fc, ...
+    'Gain',                cfg.gain_rx, ...
+    'MasterClockRate',     mcr, ...
+    'DecimationFactor',    decim, ...
+    'SamplesPerFrame',     sys.rx_length, ...
+    'OutputDataType',      'single', ...
+    'EnableBurstMode',     true, ...
+    'NumFramesInBurst',    1);
+
+if strcmp(cfg.antenna_mode, 'single_txrx')
+    rx_port = 'TX/RX';
+elseif strcmp(cfg.antenna_mode, 'dual_rx2')
+    rx_port = 'RX2';
+else
+    error('cfg.antenna_mode 必須是 ''single_txrx'' 或 ''dual_rx2''。');
+end
+if isprop(radio.rx, 'ReceiveAntennaPort')
+    radio.rx.ReceiveAntennaPort = rx_port;
+    fprintf('[天線] RX-Only ReceiveAntennaPort = ''%s'' (Fs = %.2f MSps, factor = %d)\n', ...
+        rx_port, cfg.Fs / 1e6, decim);
+else
+    warning('此 MATLAB 版本沒有 ReceiveAntennaPort，接收固定走 RX2。');
+end
+
+% 預熱接收緩衝區
+for k_fl = 1:3
+    radio.rx();
+end
+radio.can_keep_locked   = true;
+radio.release_on_switch = false;
+end
+
+
 function radio = set_release_mode(radio, use_release)
 radio.release_on_switch = logical(use_release);
 if use_release
-    try stopTransmission(radio.tx); catch; end
-    try release(radio.tx);          catch; end
-    try release(radio.rx);          catch; end
+    try if isfield(radio, 'tx') && ~isempty(radio.tx), stopTransmission(radio.tx); release(radio.tx); end; catch; end
+    try if isfield(radio, 'rx') && ~isempty(radio.rx), release(radio.rx); end; catch; end
 end
 end
 
 
 function release_radio(radio)
-try stopTransmission(radio.tx); catch; end
-try release(radio.tx);          catch; end
-try release(radio.rx);          catch; end
+try if isfield(radio, 'tx') && ~isempty(radio.tx), stopTransmission(radio.tx); release(radio.tx); end; catch; end
+try if isfield(radio, 'rx') && ~isempty(radio.rx), release(radio.rx); end; catch; end
 end
 
 
@@ -357,6 +414,44 @@ while toc(t0) < timeout_s
         r.bank_rho = rho(exp_b);
         ok  = true;
         res = r;
+        return;
+    end
+    info.wrong_bank = info.wrong_bank + 1;
+end
+end
+
+
+function [ok, res, bank_id, info] = capture_any_probe(sys, radio, timeout_s)
+% 被動監聽任意方向之 TDD 探測封包 (回傳 bank_id: 1/2 = Alice->Bob, 3/4 = Bob->Alice)
+ok      = false;
+res     = struct();
+bank_id = 0;
+info    = struct('n_win', 0, 'diag', struct('rx_peak', 0, 'snr_est_db', -Inf, ...
+    'max_Mt', 0, 'best_rho', 0, 'best_tail', 0), 'wrong_bank', 0);
+t0 = tic;
+while toc(t0) < timeout_s
+    rx_raw = double(radio.rx());
+    info.n_win = info.n_win + 1;
+    [fs_idx, dg, r_clean, p_noise] = detect_frame(sys, rx_raw);
+    info.diag = dg;
+    if isempty(fs_idx)
+        continue;
+    end
+    r = process_ofdm_frame(sys, r_clean, p_noise, fs_idx);
+
+    y      = r.Y_final(:);
+    y_norm = norm(y) + 1e-12;
+    rho    = zeros(1, numel(sys.bank));
+    for b = 1:numel(sys.bank)
+        rho(b) = abs(sys.bank(b).X_unit' * y) / y_norm;
+    end
+    [rho_max, b_best] = max(rho);
+    if rho_max > 0.35
+        r.ber      = mean(r.rx_bits(:) ~= sys.bank(b_best).tx_bits(:));
+        r.bank_rho = rho_max;
+        ok      = true;
+        res     = r;
+        bank_id = b_best;
         return;
     end
     info.wrong_bank = info.wrong_bank + 1;

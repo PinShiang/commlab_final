@@ -31,6 +31,8 @@ addpath(fullfile(this_dir, 'skg_lib'));
 cfg.role            = 'alice';
 cfg.bob_pc_ip       = '192.168.0.109';  % ★ 請改成 PC-B 在電腦間網路上的 IP (ipconfig 查詢)
 cfg.tcp_port        = 50000;            % [需與 Bob 一致] TCP 公開控制通道埠
+cfg.eve_pc_ip       = '192.168.50.35';  % [選填] 若要示範 Eve 竊聽公開 TCP 並即時量化，填入 PC-E IP (留空=不連 Eve)
+cfg.eve_tcp_port    = 50001;            % [需與 Eve 一致] Eve 公開通道監聽埠
 cfg.usrp_ip         = '192.168.10.2';   % 本機 USRP-2920 IP
 cfg.save_dir        = 'results_e2e';    % 實驗紀錄存檔資料夾
 
@@ -125,6 +127,22 @@ if ~ack.ok
 end
 if ~(radio.can_keep_locked && logical(ack.can_keep_locked))
     radio = skg_ofdm_phy('set_release_mode', radio, true);
+end
+
+% [選填] 連線至 Eve 公開通道竊聽端 (僅轉發公開控制訊息，絕不傳送任何秘密值)
+eve_conn = [];
+if ~isempty(strtrim(cfg.eve_pc_ip))
+    try
+        eve_conn = tcpclient(strtrim(cfg.eve_pc_ip), cfg.eve_tcp_port, 'ConnectTimeout', 3, 'Timeout', 5);
+        configureTerminator(eve_conn, "LF");
+        eve_tap(eve_conn, hello);
+        fprintf('  [Eve Tap] 已連線至 Eve (%s:%d)，將同步轉發公開 TCP 協議訊息。\n', ...
+            strtrim(cfg.eve_pc_ip), cfg.eve_tcp_port);
+    catch ME
+        eve_conn = [];
+        fprintf('  [Eve Tap] 無法連線至 Eve (%s:%d: %s)，改以純 Alice <-> Bob 模式執行。\n', ...
+            strtrim(cfg.eve_pc_ip), cfg.eve_tcp_port, ME.message);
+    end
 end
 
 cap_timeout = cfg.cap_timeout_s;
@@ -277,9 +295,11 @@ while ~key_established
         ans_re = strtrim(lower(input('  要重新執行通道探測嗎？(y/n) [y]: ', 's')));
         if isempty(ans_re) || strcmp(ans_re, 'y')
             skg_ofdm_phy('tcp_send', conn, struct('cmd', 'REPROBE'));
+            eve_tap(eve_conn, struct('cmd', 'REPROBE'));
             continue;
         else
             skg_ofdm_phy('tcp_send', conn, struct('cmd', 'END'));
+            eve_tap(eve_conn, struct('cmd', 'END'));
             break;
         end
     end
@@ -288,6 +308,8 @@ while ~key_established
     ds_shared = max(pre_a.ds_step, round(m_gate.ds_step));
     pre_opts.ds_step_shared = ds_shared;
     pre_a = skg_single_preprocess(rss_local(ok_idx), H_local(:, ok_idx), probe_rate_hz, pre_opts);
+    eve_tap(eve_conn, struct('cmd', 'EVE_STAGE2', 'probe_rate_hz', probe_rate_hz, ...
+        'ds_shared', ds_shared, 'gate_pass', true));
     fprintf('  -> 門檻通過 [ACCEPT]！雙端同步降取樣步長 D = %d (Tp = %.2f s)，特徵長度 = %d\n', ...
         ds_shared, ds_shared / probe_rate_hz, numel(pre_a.feat));
     if cfg.enable_stage_plots
@@ -306,8 +328,11 @@ while ~key_established
         error('未收到 Bob 的 QUANT_MASK_ACK。');
     end
     q_a = skg_single_quantize(pre_a.feat, q_opts, m_qm.keep_mask);
+    % 模擬 Eve 在公開通道上竊聽到雙端交集遮罩 (僅遮罩，不含任何量化位元值)
+    eve_tap(eve_conn, struct('cmd', 'EVE_STAGE3', 'shared_keep', double(q_a.shared_keep)));
     fprintf('  -> 量化方法=%s (alpha=%.2f)，雙端交集保留率 = %.1f%%，原始量化位元 = %d bits\n', ...
         q_a.method, q_a.alpha, q_a.keep_ratio * 100, q_a.n_bits);
+    fprintf('  [Alice Quantized Bits (前64b)] %s\n', format_bits_preview(q_a.bits, 64));
     if cfg.enable_stage_plots
         skg_e2e_visualize('stage3_quantize', 'Alice', pre_a, q_loc_a, q_a, m_qm.keep_mask, cfg.save_dir);
     end
@@ -382,9 +407,11 @@ while ~key_established
         ans_re = strtrim(lower(input('  要重新探測嗎？(y/n) [y]: ', 's')));
         if isempty(ans_re) || strcmp(ans_re, 'y')
             skg_ofdm_phy('tcp_send', conn, struct('cmd', 'REPROBE'));
+            eve_tap(eve_conn, struct('cmd', 'REPROBE'));
             continue;
         else
             skg_ofdm_phy('tcp_send', conn, struct('cmd', 'END'));
+            eve_tap(eve_conn, struct('cmd', 'END'));
             break;
         end
     end
@@ -443,14 +470,35 @@ if key_established
         end
     end
     skg_ofdm_phy('tcp_send', conn, struct('cmd', 'END'));
+    eve_tap(eve_conn, struct('cmd', 'END'));
 end
 
 clear conn;
+clear eve_conn;
 clear guard_radio;
 fprintf('\n[Alice] 端對端 Demo 結束，已釋放 USRP 資源。\n');
 
 
 %% ---------------- Local Helpers ----------------
+function eve_tap(eve_conn, s)
+if ~isempty(eve_conn)
+    try skg_ofdm_phy('tcp_send', eve_conn, s); catch; end
+end
+end
+
+function str = format_bits_preview(bits, max_n)
+b = double(bits(:).') ~= 0;
+n = min(numel(b), max_n);
+if n == 0, str = '(empty)'; return; end
+parts = cell(1, ceil(n / 8));
+for k = 1:numel(parts)
+    i1 = (k - 1) * 8 + 1;
+    i2 = min(n, k * 8);
+    parts{k} = char('0' + b(i1:i2));
+end
+str = strjoin(parts, ' ');
+if numel(b) > max_n, str = [str ' ...']; end
+end
 function h = init_live_plot(N_P, role, sid)
 h.fig = figure('Name', sprintf('[%s] E2E Session #%d Live Local RSS', role, sid), 'Position', [70 90 880 420]);
 h.raw = plot(1:N_P, nan(N_P, 1), 'b-o', 'LineWidth', 1.5, 'MarkerSize', 3, 'MarkerFaceColor', 'b');

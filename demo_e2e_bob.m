@@ -9,11 +9,12 @@
 %    Stage 5 : 隱私放大 (Counter-Mode SHA-256) + 64-bit 雜湊標籤驗證 (100% 金鑰一致)
 %    Stage 6 : NIST SP 800-22 隨機性檢測
 %    Stage 7 : 空中 OFDM 加密訊息接收 Demo (接收 Alice 空中密文並以本機金鑰即時解密，
-%              同時並列示範 Eve 錯誤金鑰解密失敗的對照結果！)
+%              同時接收同步監聽端 Eve 實際推導之真實金鑰與解碼結果進行並排比較！)
 %
-%  執行順序:
-%    1. 先在 PC-B 執行本程式 demo_e2e_bob.m (等待 Alice 連線)
-%    2. 再於 PC-A 執行 demo_e2e_alice.m
+%  執行順序 (三機真實硬體同步):
+%    1. 先在 PC-B 執行本程式 demo_e2e_bob.m (開啟 Port 50000 與 Eve 同步埠 Port 50001)
+%    2. 在 PC-E 執行 demo_e2e_eve.m (連上 PC-B Port 50001 並啟動 RX-Only USRP 同步監聽)
+%    3. 在 PC-A 執行 demo_e2e_alice.m (連上 PC-B Port 50000 並按 Enter 開始探測)
 %  ========================================================================
 
 if exist('guard_radio', 'var'), clear guard_radio; end
@@ -94,15 +95,15 @@ cap_timeout = cfg.cap_timeout_s;
 tx_timeout  = max(cfg.tx_timeout_s, cap_timeout + 4);
 attempt_id  = 0;
 
-pre_b       = struct();
-pre_opts    = struct();
-q_b         = struct();
-rec_b       = struct();
-pa_b        = struct();
+pre_b         = struct();
+pre_opts      = struct();
+q_b           = struct();
+rec_b         = struct();
+pa_b          = struct();
 probe_rate_hz = NaN;
 duration_s    = NaN;
-eve_fake_key  = 'deadbeef0123456789abcdef00112233445566778899aabbccddeeff00112233';
 eve_live      = empty_eve_live();
+eve_hello_sent = false;
 stage7_log    = struct();
 save_path     = '';
 
@@ -139,10 +140,14 @@ while true
             end
 
             % 自動同步 Alice 的 SKG 參數
-            skg_cfg    = m;
-            eve_live   = empty_eve_live();
-            stage7_log = struct();
-            eve_tap(eve_server, m);   % 公開 HELLO 參數同步給 Eve (若有連線)
+            skg_cfg        = m;
+            eve_live       = empty_eve_live();
+            eve_hello_sent = false;
+            stage7_log     = struct();
+            if ~isempty(eve_server) && eve_server.Connected
+                eve_tap(eve_server, m);
+                eve_hello_sent = true;
+            end
             attempt_id = 1;
             [rss_local, snr_local, ber_local, dt_ms, t_round, H_local, pending, t_exp, hlv] = ...
                 reset_probe_state(skg_cfg.num_probes, numel(sys.used_sc), attempt_id);
@@ -167,7 +172,18 @@ while true
 
         case 'AB_GO'
             p = m.p;
-            if isempty(t_exp), t_exp = tic; end
+            if isempty(t_exp)
+                t_exp = tic;
+                if ~isempty(eve_server) && eve_server.Connected
+                    if ~eve_hello_sent
+                        eve_tap(eve_server, skg_cfg);
+                        eve_hello_sent = true;
+                    end
+                    fprintf('  [Bob <-> Eve Sync] Eve 在線 (%s)，同步進行真實 RF 監聽中。\n', eve_server.ClientAddress);
+                else
+                    fprintf('  [Bob 提示] Eve 尚未連上 Port %d (本次不使用任何模擬/假 Eve 金鑰)。\n', cfg.eve_tcp_port);
+                end
+            end
             if radio.release_on_switch
                 try release(radio.tx); catch; end
             end
@@ -310,14 +326,14 @@ while true
             pa_opts = struct('target_bits', skg_cfg.target_key_bits, 'secret_rate', rec_b.sec_rate, 'salt', char(skg_cfg.pa_salt));
             pa_b    = skg_single_privacy_amp('extract', rec_b.bits_out, pa_opts);
 
-            % 同步公開鹽值與金鑰長度給 Eve，並接收 Eve 即時推導出的金鑰摘要 (供 Demo 畫面對照)
+            % 同步公開鹽值與金鑰長度給 Eve，並等待接收 Eve 根據其實測 RF 通道推導出的真實金鑰
             eve_flush(eve_server);
             eve_tap(eve_server, struct('cmd', 'EVE_STAGE5', ...
                 'n_key_bits',    pa_b.n_key_bits, ...
                 'sec_rate',      rec_b.sec_rate, ...
                 'pa_salt',       char(skg_cfg.pa_salt), ...
                 'ab_verify_tag', pa_b.verify_tag));
-            eve_kmsg = eve_wait_cmd(eve_server, 'EVE_KEY_REPORT', 1.8);
+            eve_kmsg = eve_wait_cmd(eve_server, 'EVE_KEY_REPORT', 10.0);
             if ~isempty(eve_kmsg) && isfield(eve_kmsg, 'key_hex') && ~isempty(eve_kmsg.key_hex)
                 eve_live.has_key    = true;
                 eve_live.key_hex    = lower(char(eve_kmsg.key_hex));
@@ -391,51 +407,57 @@ while true
             if radio.release_on_switch, release(radio.rx); end
 
             if ok_d
-                % 若 Eve 在線，於回傳 ENC_ACK 停止 Alice 發射前短暫等待至多 0.45s，讓 Eve USRP 也同步抓到空中封包並回報解碼結果
-                eve_dmsg = eve_wait_cmd(eve_server, 'EVE_DEC_REPORT', 0.45, m.msg_idx);
+                % 若 Eve 在線，於回傳 ENC_ACK 停止 Alice 發射前等待 Eve USRP 同步抓到空中封包並回報真實解碼結果
+                eve_dmsg = eve_wait_cmd(eve_server, 'EVE_DEC_REPORT', 1.2, m.msg_idx);
 
                 dec_bob = skg_single_privacy_amp('decrypt', res_d.raw_bytes, pa_b.key_hex);
+                dec_eve = [];
                 if ~isempty(eve_dmsg) && isfield(eve_dmsg, 'rx_ok') && logical(eve_dmsg.rx_ok)
                     dec_eve = skg_single_privacy_amp('decrypt', res_d.raw_bytes, char(eve_dmsg.key_hex));
                     dec_eve.plaintext = char(eve_dmsg.plaintext);
                     dec_eve.mac_ok    = logical(eve_dmsg.mac_ok);
-                    dec_eve.eve_mode  = sprintf('Eve Live (%s)', char(eve_dmsg.eve_source));
+                    dec_eve.eve_mode  = sprintf('Eve Real Key (%s)', char(eve_dmsg.eve_source));
                     dec_eve.rf_note   = sprintf('Eve RF SNR=%.1f dB', double(eve_dmsg.snr_db));
                 elseif eve_live.has_key
-                    % Eve 在線但因距離過遠未抓到此次 RF 資料幀：將公開空中密文轉給 Eve 以其真實推導金鑰嘗試解碼
+                    % Bob 已於 Stage 5 取得 Eve 真實推導出的金鑰：直接以 Eve 真實金鑰對實測空中密文進行解碼比較 (無任何模擬假 Key)
                     eve_tap(eve_server, struct('cmd', 'EVE_AIR_CIPHER', 'msg_idx', m.msg_idx, ...
                         'raw_bytes', double(res_d.raw_bytes(:).'), 'snr_db', res_d.snr_db, 'cfo_hz', res_d.cfo_hz));
                     dec_eve = skg_single_privacy_amp('decrypt', res_d.raw_bytes, eve_live.key_hex);
-                    dec_eve.eve_mode = sprintf('Eve Live Key (%s)', eve_live.eve_source);
-                    dec_eve.rf_note  = 'Air Cipher Intercept';
-                else
-                    n_hex_need = max(2, ceil(pa_b.n_key_bits / 4));
-                    fake_short = eve_fake_key(1 : min(numel(eve_fake_key), n_hex_need));
-                    dec_eve = skg_single_privacy_amp('decrypt', res_d.raw_bytes, fake_short);
-                    dec_eve.eve_mode = 'Eve (Wrong Key)';
-                    dec_eve.rf_note  = 'Wrong Key';
+                    dec_eve.eve_mode = sprintf('Eve Real Key (%s)', eve_live.eve_source);
+                    dec_eve.rf_note  = 'Real Eve Key';
                 end
 
-                skg_ofdm_phy('tcp_send', server, struct( ...
+                ack_enc = struct( ...
                     'cmd',           'ENC_ACK', ...
                     'ok',            true, ...
                     'mac_ok',        dec_bob.mac_ok, ...
                     'snr_db',        res_d.snr_db, ...
                     'n_fec_fixed',   res_d.n_fec_fixed, ...
                     'bob_plaintext', dec_bob.plaintext, ...
-                    'eve_mode',      dec_eve.eve_mode, ...
-                    'eve_key_hex',   dec_eve.key_hex, ...
-                    'eve_mac_ok',    dec_eve.mac_ok, ...
-                    'eve_plaintext', dec_eve.plaintext));
+                    'eve_mode',      '', ...
+                    'eve_key_hex',   '', ...
+                    'eve_mac_ok',    false, ...
+                    'eve_plaintext', '');
+                if ~isempty(dec_eve)
+                    ack_enc.eve_mode      = dec_eve.eve_mode;
+                    ack_enc.eve_key_hex   = dec_eve.key_hex;
+                    ack_enc.eve_mac_ok    = dec_eve.mac_ok;
+                    ack_enc.eve_plaintext = dec_eve.plaintext;
+                end
+                skg_ofdm_phy('tcp_send', server, ack_enc);
 
                 fprintf('  [空中 OFDM 解調成功] SNR = %.1f dB | CFO = %+.0f Hz | Hamming FEC 修正 = %d bits\n', ...
                     res_d.snr_db, res_d.cfo_hz, res_d.n_fec_fixed);
                 fprintf('  空中截獲密文 (Hex)         : %s\n', dec_bob.cipher_hex);
                 fprintf('  ------------------------------------------------------------------\n');
-                fprintf('  [Bob Key    ] %s -> [MAC=%-4s] 解碼結果: %s\n', ...
+                fprintf('  [Bob Real Key] %s -> [MAC=%-4s] 解碼結果: %s\n', ...
                     dec_bob.key_hex, ternary(dec_bob.mac_ok, 'PASS', 'FAIL'), dec_bob.plaintext);
-                fprintf('  [%-11s] %s -> [MAC=%-4s] 解碼結果: %s\n', ...
-                    dec_eve.eve_mode, dec_eve.key_hex, ternary(dec_eve.mac_ok, 'PASS', 'FAIL'), dec_eve.plaintext);
+                if ~isempty(dec_eve)
+                    fprintf('  [%-12s] %s -> [MAC=%-4s] 解碼結果: %s\n', ...
+                        dec_eve.eve_mode, dec_eve.key_hex, ternary(dec_eve.mac_ok, 'PASS', 'FAIL'), dec_eve.plaintext);
+                else
+                    fprintf('  [提示] 本次未連線 Eve (無任何假金鑰模擬)；連線 demo_e2e_eve 後即會並排顯示 Eve 真實金鑰與解碼結果。\n');
+                end
                 fprintf('  ------------------------------------------------------------------\n');
                 if cfg.enable_stage_plots
                     skg_e2e_visualize('stage7_decrypt_rx', 'Bob', res_d, dec_bob, dec_eve, cfg.save_dir);

@@ -564,6 +564,38 @@ if has_bob && has_eve
     ax_s = axes('Parent', hfig, 'Position', [0.04 0.04 0.92 0.40]);
     draw_bob_eve_decode_cards(ax_s, res_d, dec_bob, dec_eve, kb_b, kb_e, key_kdr);
 
+elseif has_bob
+    % 僅 Bob 真實結果視角 (未連線 Eve 時不使用任何假 Eve Key)
+    kb_b = get_dec_key_bits(dec_bob);
+    ax_k = axes('Parent', hfig, 'Position', [0.46 0.64 0.50 0.21]);
+    if ~isempty(kb_b)
+        draw_single_row_key_strip(ax_k, kb_b, {sprintf('Bob %db', numel(kb_b))});
+        xlabel(ax_k, sprintf('Bob PHY-SKG Key Bits (1 .. %d): %s', numel(kb_b), format_bits_grouped(kb_b, 64)), ...
+            'FontSize', 9.0, 'FontName', 'FixedWidth', 'Interpreter', 'none');
+        title(ax_k, sprintf('[Bob] SHA-256 Secret Key Sequence (%d bits, Single Row)\nKey Hex: %s', ...
+            numel(kb_b), dec_bob.key_hex), 'FontSize', 10.2, 'FontWeight', 'bold', ...
+            'Color', [0.08 0.48 0.24], 'Interpreter', 'none');
+    else
+        axis(ax_k, 'off');
+    end
+
+    ax_s = axes('Parent', hfig, 'Position', [0.04 0.05 0.92 0.39]);
+    axis(ax_s, 'off'); xlim(ax_s, [0 1]); ylim(ax_s, [0 1]);
+    rectangle(ax_s, 'Position', [0.01 0.04 0.98 0.92], 'Curvature', 0.03, ...
+        'FaceColor', [0.94 0.99 0.95], 'EdgeColor', [0.15 0.62 0.34], 'LineWidth', 1.8);
+    text(ax_s, 0.04, 0.82, '[BOB LEGITIMATE RECEIVER] OVER-THE-AIR 925 MHz OFDM DECODE & DECRYPTION RESULT', ...
+        'FontSize', 11.5, 'FontWeight', 'bold', 'Color', [0.08 0.48 0.24], 'Interpreter', 'none');
+    text(ax_s, 0.04, 0.62, sprintf('1. Intercepted Air Ciphertext (Hex) :  %s   (Nonce: %s)', ...
+        truncate_str(dec_bob.cipher_hex, 44), dec_bob.nonce_hex), ...
+        'FontSize', 10.0, 'FontName', 'FixedWidth', 'Color', [0.22 0.22 0.22], 'Interpreter', 'none');
+    text(ax_s, 0.04, 0.42, sprintf('2. Bob PHY-SKG Secret Key (Hex)     :  %s   (%d bits)', ...
+        truncate_str(dec_bob.key_hex, 44), numel(kb_b)), ...
+        'FontSize', 10.0, 'FontName', 'FixedWidth', 'Color', [0.10 0.38 0.20], 'Interpreter', 'none');
+    text(ax_s, 0.04, 0.19, sprintf('3. Bob Decoded Plaintext [MAC=%s] :  "%s"   (Connect demo_e2e_eve for real Eve comparison)', ...
+        ternary(dec_bob.mac_ok, 'PASS', 'FAIL'), dec_bob.plaintext), ...
+        'FontSize', 12.0, 'FontWeight', 'bold', ...
+        'Color', ternary(dec_bob.mac_ok, [0.06 0.46 0.22], [0.80 0.14 0.14]), 'Interpreter', 'none');
+
 elseif has_eve
     % Eve 本機獨立視角 (不需得知 Bob 私密金鑰，直接顯示 Eve 推導之單行 Key 與攔截解碼失敗結果)
     kb_e = get_dec_key_bits(dec_eve);
@@ -637,14 +669,31 @@ draw_mismatch_strip(ax2, [double(ka ~= kb); double(ka ~= ke)], {'Alice vs. Bob',
 xlabel(ax2, sprintf('SHA-256 Final Key Bit Index (1 .. %d)   [Green = Bit Match, Red = Bit Mismatch]', L), 'FontSize', 9.5);
 
 % --- Panel 3 (下): 空中 OFDM 星座圖 (左下) + 各自金鑰與解碼結果對照卡 (右下) ---
-if ~isempty(res_d) && isstruct(res_d) && isfield(res_d, 'Y_final') && ~isempty(res_d.Y_final)
-    ax_q = axes('Parent', hfig, 'Position', [0.05 0.06 0.26 0.35]);
-    draw_qpsk_constellation(ax_q, 'Air RX', res_d);
-    ax_s = axes('Parent', hfig, 'Position', [0.34 0.05 0.62 0.37]);
+has_real_dec = ~isempty(dec_bob) && isstruct(dec_bob) && isfield(dec_bob, 'cipher_hex') && ...
+               ~isempty(dec_eve) && isstruct(dec_eve) && isfield(dec_eve, 'cipher_hex');
+if has_real_dec
+    if ~isempty(res_d) && isstruct(res_d) && isfield(res_d, 'Y_final') && ~isempty(res_d.Y_final)
+        ax_q = axes('Parent', hfig, 'Position', [0.05 0.06 0.26 0.35]);
+        draw_qpsk_constellation(ax_q, 'Air RX', res_d);
+        ax_s = axes('Parent', hfig, 'Position', [0.34 0.05 0.62 0.37]);
+    else
+        ax_s = axes('Parent', hfig, 'Position', [0.05 0.05 0.90 0.37]);
+    end
+    draw_bob_eve_decode_cards(ax_s, res_d, dec_bob, dec_eve, kb, ke, kdr_ae);
 else
-    ax_s = axes('Parent', hfig, 'Position', [0.05 0.05 0.90 0.37]);
+    ax_s = axes('Parent', hfig, 'Position', [0.05 0.08 0.90 0.32]);
+    axis(ax_s, 'off'); xlim(ax_s, [0 1]); ylim(ax_s, [0 1]);
+    rectangle(ax_s, 'Position', [0 0 1 1], 'Curvature', 0.04, ...
+        'FaceColor', [0.97 0.98 1.00], 'EdgeColor', [0.25 0.45 0.72], 'LineWidth', 1.5);
+    text(ax_s, 0.03, 0.78, 'REAL SHA-256 KEY SUMMARY (NO SIMULATED STAGE 7 PACKET IN RECORDED MAT FILES)', ...
+        'FontSize', 10.8, 'FontWeight', 'bold', 'Color', [0.10 0.25 0.50], 'Interpreter', 'none');
+    text(ax_s, 0.03, 0.54, sprintf('Alice Key (%db) : %s   |   Bits: %s', L, pa_a.key_hex, format_bits_grouped(ka, 48)), ...
+        'FontSize', 9.8, 'FontName', 'FixedWidth', 'Color', [0.08 0.46 0.24], 'Interpreter', 'none');
+    text(ax_s, 0.03, 0.33, sprintf('Bob   Key (%db) : %s   |   Bits: %s   [KDR = %.1f%%]', L, pa_b.key_hex, format_bits_grouped(kb, 48), kdr_ab), ...
+        'FontSize', 9.8, 'FontName', 'FixedWidth', 'Color', [0.08 0.46 0.24], 'Interpreter', 'none');
+    text(ax_s, 0.03, 0.12, sprintf('Eve   Key (%db) : %s   |   Bits: %s   [KDR = %.1f%%]', L, pa_e.key_hex, format_bits_grouped(ke, 48), kdr_ae), ...
+        'FontSize', 9.8, 'FontName', 'FixedWidth', 'Color', [0.78 0.15 0.15], 'Interpreter', 'none');
 end
-draw_bob_eve_decode_cards(ax_s, res_d, dec_bob, dec_eve, kb, ke, kdr_ae);
 
 save_stage_fig(hfig, save_dir, 'e2e_eve_key_decrypt_comparison.png');
 end

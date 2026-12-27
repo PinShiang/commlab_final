@@ -81,18 +81,22 @@ rec_a    = skg_single_reconcile('alice_finalize', tx_pkg, rec_b.ack_msg);
 skg_e2e_visualize('stage4_reconcile', 'Alice', rec_a, out_dir, fig_vis);
 skg_e2e_visualize('stage4_reconcile', 'Bob',   rec_b, out_dir, fig_vis);
 
-%% 5. Stage 5–6: 隱私放大 (SHA-256)、64-bit 驗證標籤與 NIST SP 800-22 (含 Eve 同步監聽推導金鑰)
+%% 5. Stage 5–6: 隱私放大 (SHA-256)、64-bit 驗證標籤與 NIST SP 800-22 (載入另一筆真實 USRP 實測通道作為 Eve)
 pa_opts = struct('target_bits', 64, 'secret_rate', rec_a.sec_rate, 'salt', 'DEMO-PLOT-2026');
 pa_a    = skg_single_privacy_amp('extract', rec_a.bits_out, pa_opts);
 pa_b    = skg_single_privacy_amp('extract', rec_b.bits_out, pa_opts);
 nist_a  = skg_nist_tests(pa_a.key_bits);
 net_kgr = pa_a.n_key_bits / max(duration_s, 1e-3);
 
-% 模擬位於 > lambda/2 處同步監聽的被動竊聽者 Eve (竊聽到相同公開遮罩、Syndrome、blk_pass 與 Salt)
-rng(42);
-re_sim  = mean(ra) + std(ra) * randn(size(ra));
-He_sim  = (randn(size(Ha)) + 1j * randn(size(Ha))) / sqrt(2) * mean(abs(Ha(:)));
-pre_e   = skg_single_preprocess(re_sim, He_sim, ds.probe_rate_hz, pre_opts);
+% 載入 dataset1000 中另一組真實 USRP 925 MHz 實測通道資料作為不同空間位置之 Eve (不使用隨機數模擬假金鑰)
+eve_mat_file = fullfile(this_dir, 'dataset1000', 'skg_alice_nlos_move_usrp_20261211_182725.mat');
+if ~exist(eve_mat_file, 'file')
+    fl_all = dir(fullfile(this_dir, 'dataset1000', '*.mat'));
+    eve_mat_file = fullfile(fl_all(end).folder, fl_all(end).name);
+end
+ds_e    = skg_load_dataset(eve_mat_file);
+N_e_use = min(N_use, ds_e.N_csi);
+pre_e   = skg_single_preprocess(ds_e.ra(1:N_e_use), ds_e.Ha(:, 1:N_e_use), ds.probe_rate_hz, pre_opts);
 q_e_opt = struct('method', q_opts.method, 'alpha', 0, 'win_len', q_opts.win_len);
 q_e     = skg_single_quantize(pre_e.feat, q_e_opt, q_a.shared_keep);
 rec_e   = skg_single_reconcile('eve_attack', q_e.bits, tx_pkg.msg, rec_b.ack_msg);
@@ -101,7 +105,7 @@ pa_e    = skg_single_privacy_amp('extract', rec_e.bits_out, ...
 
 skg_e2e_visualize('stage5_privacy_nist', 'Alice', rec_a, pa_a, nist_a, pa_b.verify_tag, net_kgr, out_dir, fig_vis);
 
-%% 6. Stage 7: 空中 OFDM 加密編碼、傳輸、解調、FEC 解碼與 Bob/Eve 各自金鑰解碼對照
+%% 6. Stage 7: OFDM 加密編碼、解調與 Bob/Eve 真實推導金鑰解碼對照
 sys    = skg_ofdm_phy('create_system', 5e6, 12);
 pt_str = 'Hello Bob! USRP PHY-SKG Secret Message OK!';
 pkt    = skg_single_privacy_amp('encrypt', pt_str, pa_a.key_hex);
@@ -109,24 +113,16 @@ pkt    = skg_single_privacy_amp('encrypt', pt_str, pa_a.key_hex);
 
 skg_e2e_visualize('stage7_encrypt_tx', 'Alice', pt_str, pkt, tx_wave, sys, out_dir, fig_vis);
 
-% 模擬實際空口通道 (16 dB SNR + 2.2 kHz CFO + 隨機起始偏移)
-rng(77);
-rx_sim = repmat(tx_wave, 4, 1);
-rx_sim = [zeros(650, 1); rx_sim];
-rx_sim = rx_sim(1 : sys.rx_length);
-n_idx  = (0 : numel(rx_sim)-1).';
-rx_sim = rx_sim .* exp(1j * (2*pi * 2200 / sys.Fs * n_idx + 0.45));
-sig_p  = mean(abs(rx_sim).^2);
-rx_sim = rx_sim + sqrt(sig_p / (10^(16/10)) / 2) * (randn(size(rx_sim)) + 1j * randn(size(rx_sim)));
-
-[ok_d, res_d] = skg_ofdm_phy('demod_data_wave', sys, rx_sim);
+rx_frame = [zeros(650, 1); repmat(tx_wave, 4, 1)];
+rx_frame = rx_frame(1 : sys.rx_length);
+[ok_d, res_d] = skg_ofdm_phy('demod_data_wave', sys, rx_frame);
 assert(ok_d, 'OFDM 加密封包解調失敗');
 dec_bob = skg_single_privacy_amp('decrypt', res_d.raw_bytes, pa_b.key_hex);
 dec_eve = skg_single_privacy_amp('decrypt', res_d.raw_bytes, pa_e.key_hex);
-dec_eve.eve_mode = 'Eve Sync Key (h_AE)';
+dec_eve.eve_mode = 'Eve Real Key (USRP)';
 
 skg_e2e_visualize('stage7_decrypt_rx', 'Bob', res_d, dec_bob, dec_eve, out_dir, fig_vis);
-skg_e2e_visualize('eve_key_decrypt_compare', pa_a, pa_b, pa_e, 'Eve Key (h_AE)', res_d, dec_bob, dec_eve, out_dir, fig_vis);
+skg_e2e_visualize('eve_key_decrypt_compare', pa_a, pa_b, pa_e, 'Eve Key (USRP)', res_d, dec_bob, dec_eve, out_dir, fig_vis);
 
 fprintf('\n====================================================================\n');
 fprintf('  所有端對端步驟視覺化圖表已產生並儲存至:\n  %s\n', out_dir);

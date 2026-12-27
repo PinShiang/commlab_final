@@ -162,6 +162,7 @@ while ~stop_all
     n_pkt_ae    = 0;
     n_pkt_be    = 0;
     t_wait      = tic;
+    t_tcp_retry = tic;
     t_exp       = [];
     t_last_pkt  = [];
     t_last_plot = tic;
@@ -178,6 +179,12 @@ while ~stop_all
             fprintf('\n[Eve] 使用者關閉監聽視窗，停止擷取。\n');
             stop_all = true;
             break;
+        end
+
+        % 若比 Bob 早啟動導致尚未連上 TCP，在等待探測期間自動背景重試連上 Bob Port 50001
+        if ~eve_tcp.connected && cur_round == 0 && ~isempty(strtrim(cfg.bob_pc_ip)) && toc(t_tcp_retry) >= 1.5
+            eve_tcp     = eve_tcp_try_reconnect(eve_tcp, cfg.bob_pc_ip, cfg.eve_tcp_port);
+            t_tcp_retry = tic;
         end
 
         % 非阻塞檢查公開 TCP 是否有新訊息 (HELLO / EVE_STAGE2 / EVE_STAGE3 / REPROBE / END)
@@ -415,9 +422,6 @@ while ~stop_all
     fprintf('  -> 請直接對照 PC-A (Alice) 與 PC-B (Bob) Stage 3 印出的前 64-bit 序列！\n');
     fprintf('========================================================================\n');
 
-    % 彈出 Eve 本地量化視覺化圖
-    plot_eve_live_quant(pre_ae, q_ae, pre_be, q_be, save_dir);
-
     % 挑選 Eve 訊號較完整之通道作為主攻擊來源 (預設優先 h_AE，對應 Alice 發射端)
     q_pri   = [];
     eve_src = 'h_AE';
@@ -429,13 +433,14 @@ while ~stop_all
         eve_src = 'h_BE';
     end
 
-    %% --- Stage 4 & Stage 5: Eve 竊聽公開 Syndrome / blk_pass / Salt 推導最終 SHA-256 金鑰 ---
+    %% --- Stage 4 & Stage 5: Eve 竊聽公開 Syndrome / blk_pass / Salt 推導最終 SHA-256 真實金鑰 ---
+    % 注意：先完成金鑰推導並立即透過 TCP 回報給 Bob，再繪圖存檔，避免 exportgraphics 延遲阻塞即時同步！
     if tcp_linked && (isempty(stage4_msg) || isempty(stage5_msg)) && ~stop_all
         t_w5 = tic;
         while (isempty(stage4_msg) || isempty(stage5_msg)) && toc(t_w5) < 20 && eve_tcp.connected
             [eve_tcp, msgs5] = eve_tcp_poll(eve_tcp);
             if isempty(msgs5)
-                pause(0.03);
+                pause(0.02);
                 continue;
             end
             for mi = 1:numel(msgs5)
@@ -489,17 +494,7 @@ while ~stop_all
         pa_pri = ternary(strcmp(eve_src, 'h_AE'), pa_ae, pa_be);
 
         if ~isempty(pa_pri) && pa_pri.n_key_bits > 0
-            fprintf('\n--- [Eve] Stage 4 & 5: 利用公開 Syndrome 與 Salt 推導最終 SHA-256 金鑰 ---\n');
-            fprintf('  [Eve 攻擊來源] %s | CRC-8 僥倖通過區塊 = %d / %d\n', ...
-                eve_src, rec_pri.n_crc_pass, rec_pri.n_blocks_ok);
-            fprintf('  [Eve Derived Key (%3d bits)] : %s\n', pa_pri.n_key_bits, pa_pri.key_hex);
-            fprintf('  [Eve Key Bits (Single Row) ] : %s\n', format_bits_preview(pa_pri.key_bits, 64));
-            if ~isempty(ab_verify_tag)
-                fprintf('  [Verify Tag 對照] Eve=%s vs. Alice/Bob=%s -> [MISMATCH! 金鑰完全不同]\n', ...
-                    pa_pri.verify_tag, ab_verify_tag);
-            end
-
-            % 即時將 Eve 推導出的金鑰回報給 Bob Demo 監控埠，讓主畫面同步並排顯示各自金鑰
+            % 第一時間將 Eve 根據實測 RF 通道算出的真實金鑰傳給 Bob，供 Bob 展現真實 Bob vs. Eve 比較
             eve_tcp_send(eve_tcp, struct( ...
                 'cmd',         'EVE_KEY_REPORT', ...
                 'eve_source',  eve_src, ...
@@ -510,9 +505,23 @@ while ~stop_all
                 'n_crc_pass',  rec_pri.n_crc_pass, ...
                 'n_blocks_ok', rec_pri.n_blocks_ok));
 
-            nist_e = skg_nist_tests(pa_pri.key_bits);
-            skg_e2e_visualize('stage5_privacy_nist', 'Eve', rec_pri, pa_pri, nist_e, ab_verify_tag, 0, save_dir);
+            fprintf('\n--- [Eve] Stage 4 & 5: 利用實測 RF 通道 + 公開 Syndrome 推導最終 SHA-256 金鑰 ---\n');
+            fprintf('  [Eve 實測來源] %s | CRC-8 通過區塊 = %d / %d\n', ...
+                eve_src, rec_pri.n_crc_pass, rec_pri.n_blocks_ok);
+            fprintf('  [Eve Real Key (%3d bits)] : %s  (已即時回報給 Bob)\n', pa_pri.n_key_bits, pa_pri.key_hex);
+            fprintf('  [Eve Key Bits           ] : %s\n', format_bits_preview(pa_pri.key_bits, 64));
+            if ~isempty(ab_verify_tag)
+                fprintf('  [Verify Tag 對照] Eve=%s vs. Alice/Bob=%s -> [MISMATCH! 金鑰完全不同]\n', ...
+                    pa_pri.verify_tag, ab_verify_tag);
+            end
         end
+    end
+
+    % 金鑰已回報給 Bob 後，再繪製並匯出 Eve 本機的 Stage 3 與 Stage 5 視覺化圖表
+    plot_eve_live_quant(pre_ae, q_ae, pre_be, q_be, save_dir);
+    if ~isempty(pa_pri) && pa_pri.n_key_bits > 0
+        nist_e = skg_nist_tests(pa_pri.key_bits);
+        skg_e2e_visualize('stage5_privacy_nist', 'Eve', rec_pri, pa_pri, nist_e, ab_verify_tag, 0, save_dir);
     end
 
     stage7_msgs = {};
@@ -898,42 +907,39 @@ else
     eve_label = 'Eve Key (h_BE)';
 end
 
-% 取得實測儲存之 Stage 7 空中 OFDM 封包，或以實測金鑰加密模擬一幀空中 OFDM 封包進行解碼對照
-res_d = []; raw_pkt_bytes = uint8([]);
+% 取得實測儲存之 Stage 7 空中加密 OFDM 封包 (完全不使用任何模擬封包或假雜訊)
+res_d = []; raw_pkt_bytes = uint8([]); eve_rf_note = '';
 if isfield(B, 'stage7_log') && isstruct(B.stage7_log) && isfield(B.stage7_log, 'raw_bytes') && ~isempty(B.stage7_log.raw_bytes)
     raw_pkt_bytes = uint8(B.stage7_log.raw_bytes);
     if isfield(B.stage7_log, 'res_d'), res_d = B.stage7_log.res_d; end
+elseif isfield(E, 'stage7_msgs') && ~isempty(E.stage7_msgs) && isfield(E.stage7_msgs{end}, 'res_d')
+    res_d         = E.stage7_msgs{end}.res_d;
+    raw_pkt_bytes = uint8(res_d.raw_bytes);
 elseif isfield(A, 'last_pkt') && isstruct(A.last_pkt) && isfield(A.last_pkt, 'raw_bytes')
     raw_pkt_bytes = uint8(A.last_pkt.raw_bytes);
 end
-
-if isempty(raw_pkt_bytes) && pa_a.n_key_bits > 0
-    pt_demo = 'Hello Bob! USRP PHY-SKG Secret Msg';
-    if isfield(A, 'last_plaintext') && ~isempty(A.last_plaintext)
-        pt_demo = char(A.last_plaintext);
+if isfield(E, 'stage7_msgs') && ~isempty(E.stage7_msgs) && isfield(E.stage7_msgs{end}, 'res_d')
+    er = E.stage7_msgs{end}.res_d;
+    if isfield(er, 'snr_db') && ~isnan(er.snr_db)
+        eve_rf_note = sprintf('Eve RF SNR=%.1f dB', er.snr_db);
     end
-    sys_cmp = skg_ofdm_phy('create_system', cfg_a.Fs, cfg_a.n_syms);
-    pkt_cmp = skg_single_privacy_amp('encrypt', pt_demo, pa_a.key_hex);
-    [~, tx_w] = skg_ofdm_phy('build_data_frame', sys_cmp, pkt_cmp.raw_bytes);
-    rng(77);
-    rx_s = repmat(tx_w, 4, 1); rx_s = [zeros(650, 1); rx_s]; rx_s = rx_s(1:sys_cmp.rx_length);
-    sig_p = mean(abs(rx_s).^2);
-    rx_s = rx_s + sqrt(sig_p / (10^(22/10)) / 2) * (randn(size(rx_s)) + 1j * randn(size(rx_s)));
-    [~, res_d]    = skg_ofdm_phy('demod_data_wave', sys_cmp, rx_s);
-    raw_pkt_bytes = res_d.raw_bytes;
 end
 
-if pa_a.n_key_bits > 0 && ~isempty(pa_e) && pa_e.n_key_bits > 0 && ~isempty(raw_pkt_bytes)
-    dec_bob = skg_single_privacy_amp('decrypt', raw_pkt_bytes, pa_b.key_hex);
-    dec_eve = skg_single_privacy_amp('decrypt', raw_pkt_bytes, pa_e.key_hex);
-    dec_eve.eve_mode = eve_label;
+if pa_a.n_key_bits > 0 && ~isempty(pa_e) && pa_e.n_key_bits > 0
+    dec_bob = [];
+    dec_eve = [];
+    if ~isempty(raw_pkt_bytes)
+        dec_bob = skg_single_privacy_amp('decrypt', raw_pkt_bytes, pa_b.key_hex);
+        dec_eve = skg_single_privacy_amp('decrypt', raw_pkt_bytes, pa_e.key_hex);
+        dec_eve.eve_mode = eve_label;
+        dec_eve.rf_note  = eve_rf_note;
+    end
 
     key_kdr_ab = bit_kdr(pa_a.key_bits, pa_b.key_bits) * 100;
-    key_kdr_ae = bit_kdr(pa_a.key_bits, pa_e.key_bits) * 100;
-    fprintf('\n  [Stage 5 & 7 三方最終 SHA-256 金鑰與解碼結果對照 (%d bits)]\n', pa_a.n_key_bits);
+    fprintf('\n  [Stage 5 & 7 三方實測最終 SHA-256 金鑰與解碼結果對照 (%d bits)]\n', pa_a.n_key_bits);
     fprintf('  ------------------------------------------------------------------------\n');
-    fprintf('  Alice Key      : %s  (Bits: %s)\n', pa_a.key_hex, format_bits_preview(pa_a.key_bits, 48));
-    fprintf('  Bob   Key      : %s  (Key KDR = %4.1f%% -> 100%% MATCH)\n', pa_b.key_hex, key_kdr_ab);
+    fprintf('  Alice Real Key : %s  (Bits: %s)\n', pa_a.key_hex, format_bits_preview(pa_a.key_bits, 48));
+    fprintf('  Bob   Real Key : %s  (Key KDR = %4.1f%% -> 100%% MATCH)\n', pa_b.key_hex, key_kdr_ab);
     if ~isempty(pa_ae)
         fprintf('  Eve Key (h_AE) : %s  (Key KDR = %4.1f%% -> MISMATCH)\n', ...
             pa_ae.key_hex, bit_kdr(pa_a.key_bits, pa_ae.key_bits) * 100);
@@ -942,10 +948,14 @@ if pa_a.n_key_bits > 0 && ~isempty(pa_e) && pa_e.n_key_bits > 0 && ~isempty(raw_
         fprintf('  Eve Key (h_BE) : %s  (Key KDR = %4.1f%% -> MISMATCH)\n', ...
             pa_be.key_hex, bit_kdr(pa_a.key_bits, pa_be.key_bits) * 100);
     end
-    fprintf('  ------------------------------------------------------------------------\n');
-    fprintf('  Intercepted Cipher (Hex) : %s\n', dec_bob.cipher_hex);
-    fprintf('  [Bob 解碼結果 | MAC=%-4s] : "%s"\n', ternary(dec_bob.mac_ok, 'PASS', 'FAIL'), dec_bob.plaintext);
-    fprintf('  [Eve 解碼結果 | MAC=%-4s] : "%s"\n', ternary(dec_eve.mac_ok, 'PASS', 'FAIL'), dec_eve.plaintext);
+    if ~isempty(dec_bob)
+        fprintf('  ------------------------------------------------------------------------\n');
+        fprintf('  實測空中密文 (Hex)        : %s\n', dec_bob.cipher_hex);
+        fprintf('  [Bob 解碼結果 | MAC=%-4s] : "%s"\n', ternary(dec_bob.mac_ok, 'PASS', 'FAIL'), dec_bob.plaintext);
+        fprintf('  [Eve 解碼結果 | MAC=%-4s] : "%s"\n', ternary(dec_eve.mac_ok, 'PASS', 'FAIL'), dec_eve.plaintext);
+    else
+        fprintf('  (本次 .mat 紀錄未執行 Stage 7 空中傳訊，僅比對三方實測 SHA-256 金鑰)\n');
+    end
     fprintf('========================================================================\n');
 
     skg_e2e_visualize('eve_key_decrypt_compare', pa_a, pa_b, pa_e, eve_label, res_d, dec_bob, dec_eve, save_dir);
@@ -1145,9 +1155,24 @@ try
     tcp.peer_addr = sprintf('%s:%d', bob_ip, port);
     fprintf('[Eve TCP] 已連上 Bob 公開通道轉發埠 (%s:%d)！\n', bob_ip, port);
 catch ME
-    fprintf('[Eve TCP] 暫無法連上 Bob (%s:%d: %s)，自動以純 RF 監聽模式執行。\n', ...
+    fprintf('[Eve TCP] 尚未偵測到 Bob (%s:%d: %s)，將在等待探測期間自動背景重連...\n', ...
         bob_ip, port, ME.message);
-    fprintf('          (提示：若要啟用公開 TCP 同步，請先在 PC-B 執行 demo_e2e_bob 再跑 demo_e2e_eve)\n');
+end
+end
+
+function tcp = eve_tcp_try_reconnect(tcp, bob_ip, port)
+bob_ip = strtrim(char(bob_ip));
+if isempty(bob_ip) || tcp.connected
+    return;
+end
+try
+    conn = tcpclient(bob_ip, port, 'ConnectTimeout', 0.6, 'Timeout', 1);
+    configureTerminator(conn, "LF");
+    tcp.kind      = sprintf('tcpclient -> %s:%d', bob_ip, port);
+    tcp.conn      = conn;
+    tcp.connected = true;
+    tcp.peer_addr = sprintf('%s:%d', bob_ip, port);
+catch
 end
 end
 

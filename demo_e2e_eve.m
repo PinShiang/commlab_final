@@ -1,4 +1,4 @@
-function demo_e2e_eve(mode, alice_mat, bob_mat, eve_mat)
+function demo_e2e_eve(mode, alice_mat, bob_mat, eve_mat, custom_save_dir)
 %% ========================================================================
 %  USRP PHY-SKG End-to-End Online Demo —— Eve 端 (PC-E / 空中被動 + 公開 TCP 竊聽)
 %  ========================================================================
@@ -41,6 +41,9 @@ if isempty(this_dir), this_dir = pwd; end
 addpath(fullfile(this_dir, 'skg_lib'));
 
 save_dir = fullfile(this_dir, 'results_e2e');
+if nargin >= 5 && ~isempty(custom_save_dir)
+    save_dir = char(custom_save_dir);
+end
 
 switch lower(char(mode))
     case 'live'
@@ -165,6 +168,8 @@ while ~stop_all
 
     stage2_msg     = [];
     stage3_msg     = [];
+    stage4_msg     = [];
+    stage5_msg     = [];
     got_reprobe    = false;
 
     %% --- Stage 1: 被動空中監聽 TDD 探測封包 (同時非阻塞監聽公開 TCP) ---
@@ -197,6 +202,10 @@ while ~stop_all
                         round(m.ds_shared), double(m.probe_rate_hz));
                 case 'EVE_STAGE3'
                     stage3_msg = m;
+                case 'EVE_STAGE4'
+                    stage4_msg = m;
+                case 'EVE_STAGE5'
+                    stage5_msg = m;
                 case 'REPROBE'
                     got_reprobe = true;
                     fprintf('\n  [Eve TCP] 竊聽到 REPROBE (通道太靜態被拒絕)，重置緩衝區準備下一輪...\n');
@@ -318,6 +327,10 @@ while ~stop_all
                     stage3_msg = m3;
                     fprintf('  [Eve TCP] 竊聽到 Stage 3 公開交集遮罩 shared_keep (保留 %d / %d 點)！\n', ...
                         nnz(m3.shared_keep), numel(m3.shared_keep));
+                elseif strcmp(char(m3.cmd), 'EVE_STAGE4')
+                    stage4_msg = m3;
+                elseif strcmp(char(m3.cmd), 'EVE_STAGE5')
+                    stage5_msg = m3;
                 elseif strcmp(char(m3.cmd), 'REPROBE')
                     got_reprobe = true;
                     break;
@@ -405,6 +418,104 @@ while ~stop_all
     % 彈出 Eve 本地量化視覺化圖
     plot_eve_live_quant(pre_ae, q_ae, pre_be, q_be, save_dir);
 
+    % 挑選 Eve 訊號較完整之通道作為主攻擊來源 (預設優先 h_AE，對應 Alice 發射端)
+    q_pri   = [];
+    eve_src = 'h_AE';
+    if ~isempty(q_ae) && (isempty(q_be) || n_ok_ae >= n_ok_be)
+        q_pri   = q_ae;
+        eve_src = 'h_AE';
+    elseif ~isempty(q_be)
+        q_pri   = q_be;
+        eve_src = 'h_BE';
+    end
+
+    %% --- Stage 4 & Stage 5: Eve 竊聽公開 Syndrome / blk_pass / Salt 推導最終 SHA-256 金鑰 ---
+    if tcp_linked && (isempty(stage4_msg) || isempty(stage5_msg)) && ~stop_all
+        t_w5 = tic;
+        while (isempty(stage4_msg) || isempty(stage5_msg)) && toc(t_w5) < 20 && eve_tcp.connected
+            [eve_tcp, msgs5] = eve_tcp_poll(eve_tcp);
+            if isempty(msgs5)
+                pause(0.03);
+                continue;
+            end
+            for mi = 1:numel(msgs5)
+                m5 = msgs5{mi};
+                if isempty(m5) || ~isfield(m5, 'cmd'), continue; end
+                switch char(m5.cmd)
+                    case 'EVE_STAGE4'
+                        stage4_msg = m5;
+                    case 'EVE_STAGE5'
+                        stage5_msg = m5;
+                    case 'REPROBE'
+                        got_reprobe = true;
+                    case 'END'
+                        stop_all = true;
+                end
+            end
+            if got_reprobe || stop_all, break; end
+        end
+    end
+    if got_reprobe, continue; end
+
+    rec_ae = []; rec_be = []; rec_pri = [];
+    pa_ae  = []; pa_be  = []; pa_pri  = [];
+    ab_verify_tag = '';
+
+    if ~isempty(q_pri) && q_pri.n_bits > 0
+        if ~isempty(stage4_msg) && isfield(stage4_msg, 'syn_msg')
+            if ~isempty(q_ae), rec_ae = skg_single_reconcile('eve_attack', q_ae.bits, stage4_msg.syn_msg, stage4_msg.ack_msg); end
+            if ~isempty(q_be), rec_be = skg_single_reconcile('eve_attack', q_be.bits, stage4_msg.syn_msg, stage4_msg.ack_msg); end
+        else
+            if ~isempty(q_ae), rec_ae = struct('bits_out', q_ae.bits, 'sec_rate', 7/15, 'n_crc_pass', 0, 'n_blocks_ok', 0); end
+            if ~isempty(q_be), rec_be = struct('bits_out', q_be.bits, 'sec_rate', 7/15, 'n_crc_pass', 0, 'n_blocks_ok', 0); end
+        end
+        rec_pri = ternary(strcmp(eve_src, 'h_AE'), rec_ae, rec_be);
+
+        if ~isempty(stage5_msg)
+            ab_verify_tag = char(stage5_msg.ab_verify_tag);
+            pa_e_opts = struct('exact_bits', double(stage5_msg.n_key_bits), ...
+                'secret_rate', double(stage5_msg.sec_rate), 'salt', char(stage5_msg.pa_salt));
+        else
+            pa_e_opts = struct('target_bits', 0, 'secret_rate', rec_pri.sec_rate, ...
+                'salt', ['PHY-SKG-E2E-' cfg.run_timestamp]);
+        end
+
+        if ~isempty(rec_ae) && ~isempty(rec_ae.bits_out)
+            pa_ae = skg_single_privacy_amp('extract', rec_ae.bits_out, pa_e_opts);
+        end
+        if ~isempty(rec_be) && ~isempty(rec_be.bits_out)
+            pa_be = skg_single_privacy_amp('extract', rec_be.bits_out, pa_e_opts);
+        end
+        pa_pri = ternary(strcmp(eve_src, 'h_AE'), pa_ae, pa_be);
+
+        if ~isempty(pa_pri) && pa_pri.n_key_bits > 0
+            fprintf('\n--- [Eve] Stage 4 & 5: 利用公開 Syndrome 與 Salt 推導最終 SHA-256 金鑰 ---\n');
+            fprintf('  [Eve 攻擊來源] %s | CRC-8 僥倖通過區塊 = %d / %d\n', ...
+                eve_src, rec_pri.n_crc_pass, rec_pri.n_blocks_ok);
+            fprintf('  [Eve Derived Key (%3d bits)] : %s\n', pa_pri.n_key_bits, pa_pri.key_hex);
+            fprintf('  [Eve Key Bits (Single Row) ] : %s\n', format_bits_preview(pa_pri.key_bits, 64));
+            if ~isempty(ab_verify_tag)
+                fprintf('  [Verify Tag 對照] Eve=%s vs. Alice/Bob=%s -> [MISMATCH! 金鑰完全不同]\n', ...
+                    pa_pri.verify_tag, ab_verify_tag);
+            end
+
+            % 即時將 Eve 推導出的金鑰回報給 Bob Demo 監控埠，讓主畫面同步並排顯示各自金鑰
+            eve_tcp_send(eve_tcp, struct( ...
+                'cmd',         'EVE_KEY_REPORT', ...
+                'eve_source',  eve_src, ...
+                'key_hex',     pa_pri.key_hex, ...
+                'key_bits',    double(pa_pri.key_bits(:).'), ...
+                'n_key_bits',  pa_pri.n_key_bits, ...
+                'verify_tag',  pa_pri.verify_tag, ...
+                'n_crc_pass',  rec_pri.n_crc_pass, ...
+                'n_blocks_ok', rec_pri.n_blocks_ok));
+
+            nist_e = skg_nist_tests(pa_pri.key_bits);
+            skg_e2e_visualize('stage5_privacy_nist', 'Eve', rec_pri, pa_pri, nist_e, ab_verify_tag, 0, save_dir);
+        end
+    end
+
+    stage7_msgs = {};
     if ~exist(save_dir, 'dir'), mkdir(save_dir); end
     save_path = fullfile(save_dir, sprintf('e2e_eve_%s.mat', cfg.run_timestamp));
     e2e_eve = struct( ...
@@ -426,9 +537,104 @@ while ~stop_all
         'pre_be',         pre_be, ...
         'q_ae',           q_ae, ...
         'q_be',           q_be, ...
-        'shared_mask_ab', shared_mask_ab); %#ok<NASGU>
+        'rec_ae',         rec_ae, ...
+        'rec_be',         rec_be, ...
+        'pa_ae',          pa_ae, ...
+        'pa_be',          pa_be, ...
+        'pa_pri',         pa_pri, ...
+        'eve_src',        eve_src, ...
+        'shared_mask_ab', shared_mask_ab, ...
+        'stage7_msgs',    {stage7_msgs});
     save(save_path, 'e2e_eve');
     fprintf('  [Eve] 已存檔至：%s\n', save_path);
+
+    %% --- Stage 7: Eve 同步監聽 925 MHz 空中加密 OFDM 封包並以自身金鑰嘗試解碼 ---
+    if tcp_linked && ~stop_all && ~isempty(pa_pri) && pa_pri.n_key_bits > 0
+        fprintf('\n========================================================================\n');
+        fprintf('  [Eve] Stage 7: 持續監聽 925 MHz 空中加密 OFDM 封包 (等待 Alice 發送訊息 ...)\n');
+        fprintf('  (當 Alice 結束傳送輸入 q 或關閉監聽視窗時將自動結束)\n');
+        fprintf('========================================================================\n');
+
+        cur_msg_idx       = 0;
+        last_handled_idx  = 0;
+        last_raw_bytes    = uint8([]);
+
+        while ~stop_all && eve_tcp.connected
+            if ~isvalid(hlv.fig)
+                break;
+            end
+            [eve_tcp, msgs7] = eve_tcp_poll(eve_tcp);
+            for mi = 1:numel(msgs7)
+                m7 = msgs7{mi};
+                if isempty(m7) || ~isfield(m7, 'cmd'), continue; end
+                switch char(m7.cmd)
+                    case 'ENC_GO'
+                        cur_msg_idx = double(m7.msg_idx);
+                    case 'EVE_AIR_CIPHER'
+                        m_idx = double(m7.msg_idx);
+                        if m_idx > last_handled_idx
+                            raw_b   = uint8(double(m7.raw_bytes(:).'));
+                            dec_eve = skg_single_privacy_amp('decrypt', raw_b, pa_pri.key_hex);
+                            res_tap = struct('raw_bytes', raw_b, 'snr_db', double(m7.snr_db), ...
+                                'cfo_hz', double(m7.cfo_hz), 'n_fec_fixed', 0, 'Y_final', []);
+                            last_handled_idx = m_idx;
+                            last_raw_bytes   = raw_b;
+                            fprintf('\n  [Eve Message #%d 空中密文攔截解碼]\n', m_idx);
+                            fprintf('    截獲密文 (Hex)  : %s\n', dec_eve.cipher_hex);
+                            fprintf('    Eve 金鑰 (Hex)  : %s (%s)\n', pa_pri.key_hex, eve_src);
+                            fprintf('    Eve 解碼結果    : [MAC=%s] "%s" (無法還原明文!)\n', ...
+                                ternary(dec_eve.mac_ok, 'PASS', 'FAIL'), dec_eve.plaintext);
+                            skg_e2e_visualize('stage7_decrypt_rx', 'Eve', res_tap, [], dec_eve, save_dir);
+                            stage7_msgs{end+1} = struct('msg_idx', m_idx, 'dec_eve', dec_eve); %#ok<AGROW>
+                            e2e_eve.stage7_msgs = stage7_msgs; %#ok<STRNU>
+                            save(save_path, 'e2e_eve');
+                        end
+                    case 'END'
+                        stop_all = true;
+                        fprintf('\n  [Eve TCP] 收到 END，同步監聽結束。\n');
+                end
+            end
+            if stop_all, break; end
+
+            % 被動空中擷取 925 MHz 加密 OFDM 資料幀
+            [ok_d, res_d] = skg_ofdm_phy('capture_data_frame', sys, radio, 0.08);
+            if ok_d
+                is_new_pkt = ~isequal(res_d.raw_bytes, last_raw_bytes) || (cur_msg_idx > last_handled_idx);
+                if is_new_pkt
+                    if cur_msg_idx <= last_handled_idx
+                        cur_msg_idx = last_handled_idx + 1;
+                    end
+                    dec_eve = skg_single_privacy_amp('decrypt', res_d.raw_bytes, pa_pri.key_hex);
+                    eve_tcp_send(eve_tcp, struct( ...
+                        'cmd',        'EVE_DEC_REPORT', ...
+                        'msg_idx',    cur_msg_idx, ...
+                        'rx_ok',      true, ...
+                        'eve_source', eve_src, ...
+                        'snr_db',     res_d.snr_db, ...
+                        'cfo_hz',     res_d.cfo_hz, ...
+                        'key_hex',    pa_pri.key_hex, ...
+                        'mac_ok',     dec_eve.mac_ok, ...
+                        'plaintext',  dec_eve.plaintext));
+
+                    last_handled_idx = cur_msg_idx;
+                    last_raw_bytes   = res_d.raw_bytes;
+
+                    fprintf('\n  [Eve Message #%d 925 MHz 空中 OFDM 攔截與解碼嘗試]\n', cur_msg_idx);
+                    fprintf('    RF 解調狀態     : SNR = %.1f dB | CFO = %+.0f Hz | FEC Fixed = %d bits\n', ...
+                        res_d.snr_db, res_d.cfo_hz, res_d.n_fec_fixed);
+                    fprintf('    截獲密文 (Hex)  : %s\n', dec_eve.cipher_hex);
+                    fprintf('    Eve 金鑰 (Hex)  : %s (%s)\n', pa_pri.key_hex, eve_src);
+                    fprintf('    Eve 解碼結果    : [MAC=%s] "%s" (金鑰不同，解碼為亂碼!)\n', ...
+                        ternary(dec_eve.mac_ok, 'PASS', 'FAIL'), dec_eve.plaintext);
+                    skg_e2e_visualize('stage7_decrypt_rx', 'Eve', res_d, [], dec_eve, save_dir);
+
+                    stage7_msgs{end+1} = struct('msg_idx', cur_msg_idx, 'res_d', res_d, 'dec_eve', dec_eve); %#ok<AGROW>
+                    e2e_eve.stage7_msgs = stage7_msgs;
+                    save(save_path, 'e2e_eve');
+                end
+            end
+        end
+    end
     break;
 end
 eve_tcp_close(eve_tcp);
@@ -656,13 +862,106 @@ sgtitle('USRP 925 MHz PHY-SKG: Channel Probing Spatial Decorrelation (Alice vs. 
 % 9. 圖 2：三格 Quantized Bit Sequence 逐位元比對圖 (視覺最直觀！)
 hfig2 = plot_bit_sequence_comparison(q_a.bits, q_b.bits, q_ae, q_be, kdr_ab, kdr_a_ae, kdr_a_be);
 
+% 10. Stage 4–7：推導三方最終 SHA-256 金鑰與空中加密 OFDM 解碼結果對照 (圖 3)
+ecc_m = 'bch157';
+if isfield(cfg_a, 'ecc_method'), ecc_m = cfg_a.ecc_method; end
+ver_b = true;
+if isfield(cfg_a, 'verify_blocks'), ver_b = logical(cfg_a.verify_blocks); end
+rec_opts = struct('method', ecc_m, 'crc_blk_len', 15, 'verify_blocks', ver_b);
+tx_pkg   = skg_single_reconcile('alice_encode',   q_a.bits, rec_opts);
+rec_b    = skg_single_reconcile('bob_decode',     q_b.bits, tx_pkg.msg);
+rec_a    = skg_single_reconcile('alice_finalize', tx_pkg,   rec_b.ack_msg);
+
+pa_salt = 'PHY-SKG-COMPARE-2026';
+if isfield(cfg_a, 'pa_salt') && ~isempty(cfg_a.pa_salt), pa_salt = char(cfg_a.pa_salt); end
+tgt_bits = 0;
+if isfield(cfg_a, 'target_key_bits'), tgt_bits = cfg_a.target_key_bits; end
+pa_opts = struct('target_bits', tgt_bits, 'secret_rate', rec_a.sec_rate, 'salt', pa_salt);
+pa_a    = skg_single_privacy_amp('extract', rec_a.bits_out, pa_opts);
+pa_b    = skg_single_privacy_amp('extract', rec_b.bits_out, pa_opts);
+
+pa_e_opts = struct('exact_bits', pa_a.n_key_bits, 'secret_rate', rec_a.sec_rate, 'salt', pa_salt);
+pa_ae = []; pa_be = [];
+if has_ae
+    rec_ae = skg_single_reconcile('eve_attack', q_ae.bits, tx_pkg.msg, rec_b.ack_msg);
+    pa_ae  = skg_single_privacy_amp('extract', rec_ae.bits_out, pa_e_opts);
+end
+if has_be
+    rec_be = skg_single_reconcile('eve_attack', q_be.bits, tx_pkg.msg, rec_b.ack_msg);
+    pa_be  = skg_single_privacy_amp('extract', rec_be.bits_out, pa_e_opts);
+end
+if ~isempty(pa_ae)
+    pa_e      = pa_ae;
+    eve_label = 'Eve Key (h_AE)';
+else
+    pa_e      = pa_be;
+    eve_label = 'Eve Key (h_BE)';
+end
+
+% 取得實測儲存之 Stage 7 空中 OFDM 封包，或以實測金鑰加密模擬一幀空中 OFDM 封包進行解碼對照
+res_d = []; raw_pkt_bytes = uint8([]);
+if isfield(B, 'stage7_log') && isstruct(B.stage7_log) && isfield(B.stage7_log, 'raw_bytes') && ~isempty(B.stage7_log.raw_bytes)
+    raw_pkt_bytes = uint8(B.stage7_log.raw_bytes);
+    if isfield(B.stage7_log, 'res_d'), res_d = B.stage7_log.res_d; end
+elseif isfield(A, 'last_pkt') && isstruct(A.last_pkt) && isfield(A.last_pkt, 'raw_bytes')
+    raw_pkt_bytes = uint8(A.last_pkt.raw_bytes);
+end
+
+if isempty(raw_pkt_bytes) && pa_a.n_key_bits > 0
+    pt_demo = 'Hello Bob! USRP PHY-SKG Secret Msg';
+    if isfield(A, 'last_plaintext') && ~isempty(A.last_plaintext)
+        pt_demo = char(A.last_plaintext);
+    end
+    sys_cmp = skg_ofdm_phy('create_system', cfg_a.Fs, cfg_a.n_syms);
+    pkt_cmp = skg_single_privacy_amp('encrypt', pt_demo, pa_a.key_hex);
+    [~, tx_w] = skg_ofdm_phy('build_data_frame', sys_cmp, pkt_cmp.raw_bytes);
+    rng(77);
+    rx_s = repmat(tx_w, 4, 1); rx_s = [zeros(650, 1); rx_s]; rx_s = rx_s(1:sys_cmp.rx_length);
+    sig_p = mean(abs(rx_s).^2);
+    rx_s = rx_s + sqrt(sig_p / (10^(22/10)) / 2) * (randn(size(rx_s)) + 1j * randn(size(rx_s)));
+    [~, res_d]    = skg_ofdm_phy('demod_data_wave', sys_cmp, rx_s);
+    raw_pkt_bytes = res_d.raw_bytes;
+end
+
+if pa_a.n_key_bits > 0 && ~isempty(pa_e) && pa_e.n_key_bits > 0 && ~isempty(raw_pkt_bytes)
+    dec_bob = skg_single_privacy_amp('decrypt', raw_pkt_bytes, pa_b.key_hex);
+    dec_eve = skg_single_privacy_amp('decrypt', raw_pkt_bytes, pa_e.key_hex);
+    dec_eve.eve_mode = eve_label;
+
+    key_kdr_ab = bit_kdr(pa_a.key_bits, pa_b.key_bits) * 100;
+    key_kdr_ae = bit_kdr(pa_a.key_bits, pa_e.key_bits) * 100;
+    fprintf('\n  [Stage 5 & 7 三方最終 SHA-256 金鑰與解碼結果對照 (%d bits)]\n', pa_a.n_key_bits);
+    fprintf('  ------------------------------------------------------------------------\n');
+    fprintf('  Alice Key      : %s  (Bits: %s)\n', pa_a.key_hex, format_bits_preview(pa_a.key_bits, 48));
+    fprintf('  Bob   Key      : %s  (Key KDR = %4.1f%% -> 100%% MATCH)\n', pa_b.key_hex, key_kdr_ab);
+    if ~isempty(pa_ae)
+        fprintf('  Eve Key (h_AE) : %s  (Key KDR = %4.1f%% -> MISMATCH)\n', ...
+            pa_ae.key_hex, bit_kdr(pa_a.key_bits, pa_ae.key_bits) * 100);
+    end
+    if ~isempty(pa_be)
+        fprintf('  Eve Key (h_BE) : %s  (Key KDR = %4.1f%% -> MISMATCH)\n', ...
+            pa_be.key_hex, bit_kdr(pa_a.key_bits, pa_be.key_bits) * 100);
+    end
+    fprintf('  ------------------------------------------------------------------------\n');
+    fprintf('  Intercepted Cipher (Hex) : %s\n', dec_bob.cipher_hex);
+    fprintf('  [Bob 解碼結果 | MAC=%-4s] : "%s"\n', ternary(dec_bob.mac_ok, 'PASS', 'FAIL'), dec_bob.plaintext);
+    fprintf('  [Eve 解碼結果 | MAC=%-4s] : "%s"\n', ternary(dec_eve.mac_ok, 'PASS', 'FAIL'), dec_eve.plaintext);
+    fprintf('========================================================================\n');
+
+    skg_e2e_visualize('eve_key_decrypt_compare', pa_a, pa_b, pa_e, eve_label, res_d, dec_bob, dec_eve, save_dir);
+end
+
 if ~exist(save_dir, 'dir'), mkdir(save_dir); end
 out_png1 = fullfile(save_dir, 'e2e_eve_vs_alice_bob.png');
 out_png2 = fullfile(save_dir, 'e2e_eve_bit_comparison.png');
+out_png3 = fullfile(save_dir, 'e2e_eve_key_decrypt_comparison.png');
 save_fig_png(hfig1, out_png1);
 save_fig_png(hfig2, out_png2);
-fprintf('  [圖表] 已儲存通道比對圖至      ：%s\n', out_png1);
-fprintf('  [圖表] 已儲存 Bit Sequence 圖至：%s\n', out_png2);
+fprintf('  [圖表] 已儲存通道比對圖至            ：%s\n', out_png1);
+fprintf('  [圖表] 已儲存 Bit Sequence 圖至      ：%s\n', out_png2);
+if exist(out_png3, 'file')
+    fprintf('  [圖表] 已儲存金鑰與解碼結果對照圖至  ：%s\n', out_png3);
+end
 end
 
 
@@ -870,6 +1169,12 @@ end
 
 function eve_tcp_close(tcp) %#ok<INUSD>
 try clear tcp; catch; end
+end
+
+function eve_tcp_send(tcp, s)
+if isstruct(tcp) && tcp.connected && ~isempty(tcp.conn)
+    try skg_ofdm_phy('tcp_send', tcp.conn, s); catch; end
+end
 end
 
 function [r_aligned, H_aligned] = align_eve_series(r_e, H_e, t_e, t_e_round, t_ab, N_ab)

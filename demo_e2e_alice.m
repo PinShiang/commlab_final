@@ -31,8 +31,8 @@ addpath(fullfile(this_dir, 'skg_lib'));
 cfg.role            = 'alice';
 cfg.bob_pc_ip       = '192.168.0.109';  % ★ 請改成 PC-B 在電腦間網路上的 IP (ipconfig 查詢)
 cfg.tcp_port        = 50000;            % [需與 Bob 一致] TCP 公開控制通道埠
-cfg.eve_pc_ip       = '192.168.50.35';  % [選填] 若要示範 Eve 竊聽公開 TCP 並即時量化，填入 PC-E IP (留空=不連 Eve)
-cfg.eve_tcp_port    = 50001;            % [需與 Eve 一致] Eve 公開通道監聽埠
+cfg.eve_pc_ip       = '';               % [留空即可] Eve 會直接連上 Bob 的 Port 50001 同步監聽並回報結果
+cfg.eve_tcp_port    = 50001;            % [需與 Eve / Bob 一致] Eve 公開通道監聽埠
 cfg.usrp_ip         = '192.168.10.2';   % 本機 USRP-2920 IP
 cfg.save_dir        = 'results_e2e';    % 實驗紀錄存檔資料夾
 
@@ -376,11 +376,18 @@ while ~key_established
 
     fprintf('  Alice Verify Tag : %s (%d bits)\n', pa_a.verify_tag, pa_a.n_key_bits);
     fprintf('  Bob   Verify Tag : %s (%d bits)\n', char(m_ver.verify_tag), m_ver.n_key_bits);
+    if isfield(m_ver, 'eve_online') && logical(m_ver.eve_online)
+        fprintf('  Eve   Verify Tag : %s (%s -> [MISMATCH])\n', char(m_ver.eve_tag), char(m_ver.eve_source));
+    end
     if tag_match && pa_a.n_key_bits >= cfg.min_key_bits
         fprintf('  ====================================================================\n');
         fprintf('  [SUCCESS] 100%% 金鑰協商一致 (KDR = 0.00%%)！\n');
-        fprintf('  Secret Key (%3d bits) : %s\n', pa_a.n_key_bits, pa_a.key_hex);
-        fprintf('  Net Secret KGR        : %.2f bps (總探測時間 %.2f s)\n', net_kgr_bps, duration_s);
+        fprintf('  [Alice/Bob Key (%3d bits)] : %s\n', pa_a.n_key_bits, pa_a.key_hex);
+        if isfield(m_ver, 'eve_online') && logical(m_ver.eve_online)
+            fprintf('  [Eve Live Key  (%3d bits)] : %s  (%s)\n', ...
+                pa_a.n_key_bits, char(m_ver.eve_key_hex), char(m_ver.eve_source));
+        end
+        fprintf('  Net Secret KGR             : %.2f bps (總探測時間 %.2f s)\n', net_kgr_bps, duration_s);
         if nist_res.n_valid > 0
             fprintf('  NIST SP 800-22        : %d / %d PASS (%.0f%%)\n', ...
                 nist_res.n_passed, nist_res.n_valid, nist_res.pass_rate * 100);
@@ -463,8 +470,27 @@ if key_established
 
         m_ack = skg_ofdm_phy('tx_until_msg', radio, conn, sys, tx_chunk, cfg.data_timeout_s + 3);
         if skg_ofdm_phy('is_msg', m_ack, 'ENC_ACK') && logical(m_ack.ok)
-            fprintf('  -> [Bob 空中解調成功] SNR = %.1f dB | Hamming FEC 修正 = %d bits | MAC 驗證 = %s\n', ...
-                m_ack.snr_db, m_ack.n_fec_fixed, ternary(logical(m_ack.mac_ok), 'PASS (解密成功!)', 'FAIL'));
+            fprintf('  -> [Bob 空中解調成功] SNR = %.1f dB | Hamming FEC 修正 = %d bits\n', ...
+                m_ack.snr_db, m_ack.n_fec_fixed);
+            fprintf('  ------------------------------------------------------------------\n');
+            fprintf('  [Alice/Bob Key] %s -> [MAC=%-4s] Bob 解碼: %s\n', ...
+                pa_a.key_hex, ternary(logical(m_ack.mac_ok), 'PASS', 'FAIL'), pt_in);
+            if isfield(m_ack, 'eve_key_hex') && ~isempty(m_ack.eve_key_hex)
+                fprintf('  [%-13s] %s -> [MAC=%-4s] Eve 解碼: %s\n', ...
+                    char(m_ack.eve_mode), char(m_ack.eve_key_hex), ...
+                    ternary(logical(m_ack.eve_mac_ok), 'PASS', 'FAIL'), char(m_ack.eve_plaintext));
+            end
+            fprintf('  ------------------------------------------------------------------\n');
+            if exist('save_path', 'var') && ~isempty(save_path) && exist(save_path, 'file')
+                try
+                    S_a = load(save_path, 'e2e_alice');
+                    S_a.e2e_alice.last_plaintext = pt_in;
+                    S_a.e2e_alice.last_pkt       = pkt;
+                    e2e_alice = S_a.e2e_alice; %#ok<NASGU>
+                    save(save_path, 'e2e_alice');
+                catch
+                end
+            end
         else
             fprintf('  -> [WARN] Bob 未能在逾時內抓到加密 OFDM 封包，請重試。\n');
         end

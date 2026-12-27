@@ -101,7 +101,10 @@ rec_b       = struct();
 pa_b        = struct();
 probe_rate_hz = NaN;
 duration_s    = NaN;
-eve_fake_key  = 'deadbeef0123456789abcdef00112233';   % Demo 對照用之 Eve 錯誤金鑰
+eve_fake_key  = 'deadbeef0123456789abcdef00112233445566778899aabbccddeeff00112233';
+eve_live      = empty_eve_live();
+stage7_log    = struct();
+save_path     = '';
 
 while true
     m = skg_ofdm_phy('tcp_recv', server, cfg.idle_timeout_s);
@@ -136,7 +139,9 @@ while true
             end
 
             % 自動同步 Alice 的 SKG 參數
-            skg_cfg = m;
+            skg_cfg    = m;
+            eve_live   = empty_eve_live();
+            stage7_log = struct();
             eve_tap(eve_server, m);   % 公開 HELLO 參數同步給 Eve (若有連線)
             attempt_id = 1;
             [rss_local, snr_local, ber_local, dt_ms, t_round, H_local, pending, t_exp, hlv] = ...
@@ -153,6 +158,8 @@ while true
 
         case 'REPROBE'
             attempt_id = attempt_id + 1;
+            eve_live   = empty_eve_live();
+            stage7_log = struct();
             eve_tap(eve_server, struct('cmd', 'REPROBE'));
             [rss_local, snr_local, ber_local, dt_ms, t_round, H_local, pending, t_exp, hlv] = ...
                 reset_probe_state(skg_cfg.num_probes, numel(sys.used_sc), attempt_id);
@@ -289,6 +296,8 @@ while true
             ack_m     = rec_b.ack_msg;
             ack_m.cmd = 'RECON_ACK';
             skg_ofdm_phy('tcp_send', server, ack_m);
+            % 將公開協商訊息 (Syndrome, CRC, blk_pass) 同步轉發給 Eve，供 Eve 推導自己的最終金鑰
+            eve_tap(eve_server, struct('cmd', 'EVE_STAGE4', 'syn_msg', m, 'ack_msg', ack_m));
             fprintf('  -> 區塊存活 = %d / %d (%.1f%%) | ECC 修正位元 = %d (估計原始 KDR = %.2f%%) | 協商後位元 = %d bits\n', ...
                 rec_b.n_blocks_ok, rec_b.n_blocks, 100 * rec_b.n_blocks_ok / max(rec_b.n_blocks, 1), ...
                 rec_b.n_err_corrected, rec_b.est_raw_kdr * 100, numel(rec_b.bits_out));
@@ -301,8 +310,31 @@ while true
             pa_opts = struct('target_bits', skg_cfg.target_key_bits, 'secret_rate', rec_b.sec_rate, 'salt', char(skg_cfg.pa_salt));
             pa_b    = skg_single_privacy_amp('extract', rec_b.bits_out, pa_opts);
 
-            skg_ofdm_phy('tcp_send', server, struct('cmd', 'KEY_VERIFY_ACK', ...
-                'verify_tag', pa_b.verify_tag, 'n_key_bits', pa_b.n_key_bits));
+            % 同步公開鹽值與金鑰長度給 Eve，並接收 Eve 即時推導出的金鑰摘要 (供 Demo 畫面對照)
+            eve_flush(eve_server);
+            eve_tap(eve_server, struct('cmd', 'EVE_STAGE5', ...
+                'n_key_bits',    pa_b.n_key_bits, ...
+                'sec_rate',      rec_b.sec_rate, ...
+                'pa_salt',       char(skg_cfg.pa_salt), ...
+                'ab_verify_tag', pa_b.verify_tag));
+            eve_kmsg = eve_wait_cmd(eve_server, 'EVE_KEY_REPORT', 1.8);
+            if ~isempty(eve_kmsg) && isfield(eve_kmsg, 'key_hex') && ~isempty(eve_kmsg.key_hex)
+                eve_live.has_key    = true;
+                eve_live.key_hex    = lower(char(eve_kmsg.key_hex));
+                eve_live.key_bits   = double(eve_kmsg.key_bits(:).');
+                eve_live.eve_source = char(eve_kmsg.eve_source);
+                eve_live.verify_tag = char(eve_kmsg.verify_tag);
+                eve_live.n_crc_pass = double(eve_kmsg.n_crc_pass);
+            end
+
+            skg_ofdm_phy('tcp_send', server, struct( ...
+                'cmd',         'KEY_VERIFY_ACK', ...
+                'verify_tag',  pa_b.verify_tag, ...
+                'n_key_bits',  pa_b.n_key_bits, ...
+                'eve_online',  eve_live.has_key, ...
+                'eve_key_hex', eve_live.key_hex, ...
+                'eve_source',  eve_live.eve_source, ...
+                'eve_tag',     eve_live.verify_tag));
 
             tag_match   = ~isempty(pa_b.verify_tag) && strcmp(pa_b.verify_tag, char(m.verify_tag));
             net_kgr_bps = pa_b.n_key_bits / max(duration_s, 1e-3);
@@ -310,13 +342,23 @@ while true
 
             fprintf('  Bob   Verify Tag : %s (%d bits)\n', pa_b.verify_tag, pa_b.n_key_bits);
             fprintf('  Alice Verify Tag : %s (%d bits)\n', char(m.verify_tag), m.n_key_bits);
+            if eve_live.has_key
+                fprintf('  Eve   Verify Tag : %s (%s -> [MISMATCH], CRC Pass=%d/%d)\n', ...
+                    eve_live.verify_tag, eve_live.eve_source, eve_live.n_crc_pass, rec_b.n_blocks_ok);
+            end
             if tag_match && pa_b.n_key_bits > 0
                 fprintf('  ====================================================================\n');
                 fprintf('  [SUCCESS] 100%% 金鑰協商一致 (KDR = 0.00%%)！\n');
-                fprintf('  Secret Key (%3d bits) : %s\n', pa_b.n_key_bits, pa_b.key_hex);
-                fprintf('  Net Secret KGR        : %.2f bps\n', net_kgr_bps);
+                fprintf('  [Bob/Alice Key (%3d bits)] : %s\n', pa_b.n_key_bits, pa_b.key_hex);
+                if eve_live.has_key
+                    L_ek = min(numel(pa_b.key_bits), numel(eve_live.key_bits));
+                    ek_kdr = 100 * mean(double(pa_b.key_bits(1:L_ek) ~= 0) ~= double(eve_live.key_bits(1:L_ek) ~= 0));
+                    fprintf('  [Eve Live Key  (%3d bits)] : %s  (Key KDR = %.1f%%)\n', ...
+                        numel(eve_live.key_bits), eve_live.key_hex, ek_kdr);
+                end
+                fprintf('  Net Secret KGR             : %.2f bps\n', net_kgr_bps);
                 if nist_res.n_valid > 0
-                    fprintf('  NIST SP 800-22        : %d / %d PASS (%.0f%%)\n', ...
+                    fprintf('  NIST SP 800-22             : %d / %d PASS (%.0f%%)\n', ...
                         nist_res.n_passed, nist_res.n_valid, nist_res.pass_rate * 100);
                 end
                 fprintf('  ====================================================================\n');
@@ -330,7 +372,7 @@ while true
                 e2e_bob = struct('cfg', cfg, 'skg_cfg', skg_cfg, 'rss_local', rss_local, 'H_local', H_local, ...
                     'dt_ms', dt_ms, 't_round', t_round, 'probe_rate_hz', probe_rate_hz, ...
                     'pre', pre_b, 'quant', q_b, 'rec', rec_b, 'pa', pa_b, 'nist', nist_res, ...
-                    'net_kgr_bps', net_kgr_bps); %#ok<NASGU>
+                    'net_kgr_bps', net_kgr_bps, 'eve_live', eve_live, 'stage7_log', stage7_log); %#ok<NASGU>
                 save(save_path, 'e2e_bob');
                 fprintf('  已存檔至：%s\n', save_path);
             else
@@ -339,6 +381,8 @@ while true
 
         case 'ENC_GO'
             fprintf('\n--- [Message #%d] 正在透過 USRP-2920 (925 MHz OFDM) 空中接收加密封包 ---\n', m.msg_idx);
+            eve_flush(eve_server);
+            eve_tap(eve_server, struct('cmd', 'ENC_GO', 'msg_idx', m.msg_idx));
             if radio.release_on_switch
                 try release(radio.tx); catch; end
             end
@@ -347,21 +391,67 @@ while true
             if radio.release_on_switch, release(radio.rx); end
 
             if ok_d
-                dec_bob = skg_single_privacy_amp('decrypt', res_d.raw_bytes, pa_b.key_hex);
-                dec_eve = skg_single_privacy_amp('decrypt', res_d.raw_bytes, eve_fake_key);
+                % 若 Eve 在線，於回傳 ENC_ACK 停止 Alice 發射前短暫等待至多 0.45s，讓 Eve USRP 也同步抓到空中封包並回報解碼結果
+                eve_dmsg = eve_wait_cmd(eve_server, 'EVE_DEC_REPORT', 0.45, m.msg_idx);
 
-                skg_ofdm_phy('tcp_send', server, struct('cmd', 'ENC_ACK', 'ok', true, ...
-                    'mac_ok', dec_bob.mac_ok, 'snr_db', res_d.snr_db, 'n_fec_fixed', res_d.n_fec_fixed));
+                dec_bob = skg_single_privacy_amp('decrypt', res_d.raw_bytes, pa_b.key_hex);
+                if ~isempty(eve_dmsg) && isfield(eve_dmsg, 'rx_ok') && logical(eve_dmsg.rx_ok)
+                    dec_eve = skg_single_privacy_amp('decrypt', res_d.raw_bytes, char(eve_dmsg.key_hex));
+                    dec_eve.plaintext = char(eve_dmsg.plaintext);
+                    dec_eve.mac_ok    = logical(eve_dmsg.mac_ok);
+                    dec_eve.eve_mode  = sprintf('Eve Live (%s)', char(eve_dmsg.eve_source));
+                    dec_eve.rf_note   = sprintf('Eve RF SNR=%.1f dB', double(eve_dmsg.snr_db));
+                elseif eve_live.has_key
+                    % Eve 在線但因距離過遠未抓到此次 RF 資料幀：將公開空中密文轉給 Eve 以其真實推導金鑰嘗試解碼
+                    eve_tap(eve_server, struct('cmd', 'EVE_AIR_CIPHER', 'msg_idx', m.msg_idx, ...
+                        'raw_bytes', double(res_d.raw_bytes(:).'), 'snr_db', res_d.snr_db, 'cfo_hz', res_d.cfo_hz));
+                    dec_eve = skg_single_privacy_amp('decrypt', res_d.raw_bytes, eve_live.key_hex);
+                    dec_eve.eve_mode = sprintf('Eve Live Key (%s)', eve_live.eve_source);
+                    dec_eve.rf_note  = 'Air Cipher Intercept';
+                else
+                    n_hex_need = max(2, ceil(pa_b.n_key_bits / 4));
+                    fake_short = eve_fake_key(1 : min(numel(eve_fake_key), n_hex_need));
+                    dec_eve = skg_single_privacy_amp('decrypt', res_d.raw_bytes, fake_short);
+                    dec_eve.eve_mode = 'Eve (Wrong Key)';
+                    dec_eve.rf_note  = 'Wrong Key';
+                end
+
+                skg_ofdm_phy('tcp_send', server, struct( ...
+                    'cmd',           'ENC_ACK', ...
+                    'ok',            true, ...
+                    'mac_ok',        dec_bob.mac_ok, ...
+                    'snr_db',        res_d.snr_db, ...
+                    'n_fec_fixed',   res_d.n_fec_fixed, ...
+                    'bob_plaintext', dec_bob.plaintext, ...
+                    'eve_mode',      dec_eve.eve_mode, ...
+                    'eve_key_hex',   dec_eve.key_hex, ...
+                    'eve_mac_ok',    dec_eve.mac_ok, ...
+                    'eve_plaintext', dec_eve.plaintext));
 
                 fprintf('  [空中 OFDM 解調成功] SNR = %.1f dB | CFO = %+.0f Hz | Hamming FEC 修正 = %d bits\n', ...
                     res_d.snr_db, res_d.cfo_hz, res_d.n_fec_fixed);
-                fprintf('  空中截獲密文 (Hex)        : %s\n', dec_bob.cipher_hex);
+                fprintf('  空中截獲密文 (Hex)         : %s\n', dec_bob.cipher_hex);
                 fprintf('  ------------------------------------------------------------------\n');
-                fprintf('  [Bob 正確金鑰解密] MAC=%-4s : %s\n', ternary(dec_bob.mac_ok, 'PASS', 'FAIL'), dec_bob.plaintext);
-                fprintf('  [Eve 錯誤金鑰嘗試] MAC=%-4s : %s  (無法破解!)\n', ternary(dec_eve.mac_ok, 'PASS', 'FAIL'), dec_eve.plaintext);
+                fprintf('  [Bob Key    ] %s -> [MAC=%-4s] 解碼結果: %s\n', ...
+                    dec_bob.key_hex, ternary(dec_bob.mac_ok, 'PASS', 'FAIL'), dec_bob.plaintext);
+                fprintf('  [%-11s] %s -> [MAC=%-4s] 解碼結果: %s\n', ...
+                    dec_eve.eve_mode, dec_eve.key_hex, ternary(dec_eve.mac_ok, 'PASS', 'FAIL'), dec_eve.plaintext);
                 fprintf('  ------------------------------------------------------------------\n');
                 if cfg.enable_stage_plots
                     skg_e2e_visualize('stage7_decrypt_rx', 'Bob', res_d, dec_bob, dec_eve, cfg.save_dir);
+                end
+
+                stage7_log = struct('msg_idx', m.msg_idx, 'raw_bytes', res_d.raw_bytes, ...
+                    'res_d', res_d, 'dec_bob', dec_bob, 'dec_eve', dec_eve);
+                if ~isempty(save_path) && exist(save_path, 'file')
+                    try
+                        S_upd = load(save_path, 'e2e_bob');
+                        S_upd.e2e_bob.eve_live   = eve_live;
+                        S_upd.e2e_bob.stage7_log = stage7_log;
+                        e2e_bob = S_upd.e2e_bob; %#ok<NASGU>
+                        save(save_path, 'e2e_bob');
+                    catch
+                    end
                 end
             else
                 skg_ofdm_phy('tcp_send', server, struct('cmd', 'ENC_ACK', 'ok', false, ...
@@ -425,6 +515,38 @@ function eve_tap(eve_srv, s)
 if ~isempty(eve_srv) && eve_srv.Connected && ~isempty(s)
     try skg_ofdm_phy('tcp_send', eve_srv, s); catch; end
 end
+end
+
+function eve_flush(eve_srv)
+if ~isempty(eve_srv) && eve_srv.Connected
+    try skg_ofdm_phy('tcp_flush', eve_srv); catch; end
+end
+end
+
+function msg_out = eve_wait_cmd(eve_srv, want_cmd, timeout_s, want_msg_idx)
+msg_out = [];
+if isempty(eve_srv) || ~eve_srv.Connected
+    return;
+end
+t0 = tic;
+while toc(t0) < timeout_s && eve_srv.Connected
+    if eve_srv.NumBytesAvailable > 0
+        m = skg_ofdm_phy('tcp_recv', eve_srv, 0.15);
+        if ~isempty(m) && isstruct(m) && isfield(m, 'cmd') && strcmp(char(m.cmd), want_cmd)
+            if nargin < 4 || isempty(want_msg_idx) || (isfield(m, 'msg_idx') && m.msg_idx == want_msg_idx)
+                msg_out = m;
+                return;
+            end
+        end
+    else
+        pause(0.02);
+    end
+end
+end
+
+function s = empty_eve_live()
+s = struct('has_key', false, 'key_hex', '', 'key_bits', [], ...
+    'eve_source', '', 'verify_tag', '', 'n_crc_pass', 0);
 end
 
 function str = format_bits_preview(bits, max_n)

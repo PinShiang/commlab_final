@@ -54,7 +54,9 @@ if L == 0
     return;
 end
 
-if opts.target_bits > 0
+if isfield(opts, 'exact_bits') && opts.exact_bits > 0
+    n_out = floor(opts.exact_bits / 8) * 8;
+elseif opts.target_bits > 0
     n_out = min(opts.target_bits, max(0, floor(L * opts.secret_rate / 8) * 8));
 else
     n_out = floor(L * opts.secret_rate / 8) * 8;
@@ -116,6 +118,9 @@ pkt.cipher_hex = bytes_to_hex(ct);
 pkt.nonce_hex  = bytes_to_hex(nonce);
 pkt.mac_hex    = bytes_to_hex(mac);
 pkt.n_pt_bytes = n_pt;
+pkt.key_hex    = lower(strtrim(char(key_hex)));
+pkt.key_bits   = hex_to_bits(pkt.key_hex);
+pkt.n_key_bits = numel(pkt.key_bits);
 end
 
 
@@ -128,6 +133,9 @@ dec.plaintext  = '';
 dec.cipher_hex = '';
 dec.nonce_hex  = '';
 dec.reason     = '';
+dec.key_hex    = lower(strtrim(char(key_hex)));
+dec.key_bits   = hex_to_bits(dec.key_hex);
+dec.n_key_bits = numel(dec.key_bits);
 
 if numel(raw) < 20   % 至少 2(magic)+8(nonce)+2(len)+0(ct)+8(mac)
     dec.reason = '封包長度不足';
@@ -322,6 +330,25 @@ bits = zeros(1, n * 8);
 for k = 1:8
     bits(k:8:end) = double(bitget(bytes, 9 - k));
 end
+end
+
+
+function bits = hex_to_bits(hex_str)
+h = lower(strtrim(char(hex_str)));
+h = h((h >= '0' & h <= '9') | (h >= 'a' & h <= 'f'));
+if isempty(h)
+    bits = zeros(1, 0);
+    return;
+end
+if mod(numel(h), 2) == 1
+    h = ['0' h];
+end
+n_bytes = numel(h) / 2;
+b = zeros(1, n_bytes, 'uint8');
+for k = 1:n_bytes
+    b(k) = uint8(hex2dec(h(2*k-1 : 2*k)));
+end
+bits = bytes_to_bits(b);
 end
 
 

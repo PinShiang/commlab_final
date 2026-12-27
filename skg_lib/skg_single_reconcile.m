@@ -34,8 +34,15 @@ switch lower(action)
         ack_msg = varargin{2};
         out = alice_finalize(tx_pkg, ack_msg);
 
+    case 'eve_attack'
+        bits_e  = varargin{1};
+        syn_msg = varargin{2};
+        ack_msg = struct();
+        if numel(varargin) >= 3 && ~isempty(varargin{3}), ack_msg = varargin{3}; end
+        out = eve_attack(bits_e, syn_msg, ack_msg);
+
     otherwise
-        error('未知 action: %s (應為 alice_encode / bob_decode / alice_finalize)', action);
+        error('未知 action: %s (應為 alice_encode / bob_decode / alice_finalize / eve_attack)', action);
 end
 end
 
@@ -274,6 +281,115 @@ res.sec_rate        = pkg.sec_rate;
 res.X_blocks        = pkg.X_blocks;
 res.syndromes       = pkg.msg.syndromes;
 res.crcs            = pkg.msg.crcs;
+end
+
+
+%% ---------------- Eve 端: 利用公開 Syndrome 與 blk_pass 嘗試推導協商位元 ----------------
+function res = eve_attack(bits_e, msg, ack_msg)
+be            = double(bits_e(:).') ~= 0;
+be            = double(be);
+method        = lower(char(msg.method));
+n_blk         = double(msg.n_blocks);
+n             = double(msg.n);
+verify_blocks = logical(msg.verify_blocks);
+
+if n_blk <= 0 || n <= 0
+    res = struct('method', method, 'n_blocks', 0, 'n_blocks_ok', 0, ...
+        'bits_out', [], 'blk_pass', false(1, 0), 'n_crc_pass', 0, ...
+        'crc_pass_mask', false(1, 0), 'n_err_corrected', 0, ...
+        'est_raw_kdr', NaN, 'sec_rate', 0, 'X_blocks', [], 'X_corr', [], ...
+        'E_hat', [], 'n_err_per_blk', []);
+    return;
+end
+
+% 若 Eve 因漏封包導致位元長度略短，補零至 n_blk * n 以完成最佳猜測攻擊
+if numel(be) < n_blk * n
+    be = [be, zeros(1, n_blk * n - numel(be))];
+end
+
+% 取得公開通道上 Bob 回傳給 Alice 的存活區塊遮罩 blk_pass
+blk_pass_ab = true(1, n_blk);
+if ~isempty(ack_msg) && isstruct(ack_msg) && isfield(ack_msg, 'blk_pass') && ~isempty(ack_msg.blk_pass)
+    bp = logical(double(ack_msg.blk_pass(:).') ~= 0);
+    L_bp = min(n_blk, numel(bp));
+    blk_pass_ab = false(1, n_blk);
+    blk_pass_ab(1:L_bp) = bp(1:L_bp);
+end
+
+switch method
+    case 'none'
+        Xe            = be(1 : n);
+        Xe_corr       = Xe;
+        E_hat         = zeros(1, n);
+        crc_pass_mask = false(1, 1);
+        bits_out      = Xe_corr;
+        sec_rate      = 1.0;
+
+    case 'crc'
+        Xe            = reshape(be(1 : n_blk * n), n, n_blk).';
+        Xe_corr       = Xe;
+        E_hat         = zeros(n_blk, n);
+        crcs_a        = double(msg.crcs(:).');
+        crc_pass_mask = false(1, n_blk);
+        for i = 1:n_blk
+            if i <= numel(crcs_a)
+                crc_pass_mask(i) = (crc8_ccitt(Xe(i, :)) == crcs_a(i));
+            end
+        end
+        bits_out = reshape(Xe_corr(blk_pass_ab, :).', 1, []);
+        sec_rate = max(0, (n - min(8, n)) / n);
+
+    case {'hamming74', 'bch157'}
+        if strcmp(method, 'hamming74')
+            code = get_hamming74_code();
+        else
+            code = get_bch157_code();
+        end
+        k       = code.k;
+        r       = code.n - k;
+        Xe      = reshape(be(1 : n_blk * n), n, n_blk).';
+        syn_a   = double(msg.syndromes(:));
+        Sa      = int_to_bits_mat(syn_a, r);
+        Se      = mod(Xe * code.H.', 2);
+        dS      = mod(Sa + Se, 2);
+        weights = 2.^(r-1 : -1 : 0).';
+        syn_idx = dS * weights + 1;
+
+        E_hat   = code.err_lut(syn_idx, :);
+        Xe_corr = mod(Xe + E_hat, 2);
+
+        crc_pass_mask = false(1, n_blk);
+        if verify_blocks && isfield(msg, 'crcs') && ~isempty(msg.crcs)
+            crcs_a = double(msg.crcs(:).');
+            for i = 1:min(n_blk, numel(crcs_a))
+                crc_pass_mask(i) = (crc8_ccitt(Xe_corr(i, :)) == crcs_a(i));
+            end
+        end
+        % Eve 強制保留 Alice/Bob 公開通過之相同區塊索引，以湊齊同長度位元進入 SHA-256
+        bits_out = reshape(Xe_corr(blk_pass_ab, :).', 1, []);
+        sec_rate = k / n;
+
+    otherwise
+        error('不支援的協商方法: %s', method);
+end
+
+n_ok     = nnz(blk_pass_ab);
+n_err_ok = nnz(E_hat(blk_pass_ab, :));
+
+res.method          = method;
+res.n_blocks        = n_blk;
+res.n_blocks_ok     = n_ok;
+res.bits_out        = bits_out;
+res.blk_pass        = blk_pass_ab;
+res.n_crc_pass      = nnz(crc_pass_mask & blk_pass_ab);
+res.crc_pass_mask   = crc_pass_mask;
+res.n_err_corrected = n_err_ok;
+res.est_raw_kdr     = n_err_ok / max(n_ok * n, 1);
+res.sec_rate        = sec_rate;
+res.X_blocks        = Xe;
+res.X_corr          = Xe_corr;
+res.E_hat           = E_hat;
+res.n_err_per_blk   = sum(E_hat, 2).';
 end
 
 
